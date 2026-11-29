@@ -5,7 +5,10 @@
 #   scripts/namespace-parity.sh                  namespace steps (e2e/namespace_parity.py)
 #   scripts/namespace-parity.sh e2e/wft_parity.py   any other parity script
 #   TEMPORAL_SRC=/path/to/temporal picks the Go source.
+#   PORT_PREFIX=2 moves every port from 1xxxx to 2xxxx, so several runs can share a machine.
 set -euo pipefail
+export PORT_PREFIX="${PORT_PREFIX:-1}"
+GO_PORT="${PORT_PREFIX}7233" RS_PORT="${PORT_PREFIX}7333"
 SCRIPT="${1:-e2e/namespace_parity.py}"
 export PATH="${CARGO_HOME:-$HOME/.cargo}/bin:$PATH"
 cd "$(dirname "$0")/.."
@@ -17,17 +20,17 @@ cargo build -q
 
 "$OUT/temporal-server" --config-file "$OUT/go-server.yaml" --allow-no-auth start >"$OUT/go.log" 2>&1 &
 GO_PID=$!
-"$ROOT/target/debug/rustify-temporal" --port 17333 --db "$OUT/rustify.db" >"$OUT/rustify.log" 2>&1 &
+"$ROOT/target/debug/rustify-temporal" --port "$RS_PORT" --db "$OUT/rustify.db" >"$OUT/rustify.log" 2>&1 &
 RS_PID=$!
 trap 'kill $GO_PID $RS_PID 2>/dev/null || true' EXIT
-for p in 17233 17333; do
+for p in $GO_PORT $RS_PORT; do
   for _ in $(seq 1 600); do nc -z 127.0.0.1 $p 2>/dev/null && break; sleep 0.1; done
 done
 sleep 2
 
-uv run --project e2e python "$SCRIPT" 127.0.0.1:17233 >"$OUT/go.json" &
+uv run --project e2e python "$SCRIPT" 127.0.0.1:$GO_PORT >"$OUT/go.json" &
 A=$!
-uv run --project e2e python "$SCRIPT" 127.0.0.1:17333 >"$OUT/rustify.json"
+uv run --project e2e python "$SCRIPT" 127.0.0.1:$RS_PORT >"$OUT/rustify.json"
 wait $A
 
 python3 - "$OUT/go.json" "$OUT/rustify.json" <<'EOF'
