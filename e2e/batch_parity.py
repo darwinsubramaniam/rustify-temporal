@@ -225,14 +225,26 @@ class Ns:
     async def event_types(self, wid: str, rid: str = "") -> list:
         return [short(EventType, e.event_type).removeprefix("EVENT_TYPE_") for e in await self.events(wid, rid)]
 
-    async def batch(self, **kw):
-        """StartBatchOperation: "OK" or the error."""
+    async def batch(self, retry_limit: bool = True, **kw):
+        """StartBatchOperation: "OK" or the error.
+
+        The Go server checks the concurrent-job limit with a visibility count of running batch
+        jobs, and its visibility lags: a start right after an earlier job finished can be
+        refused. Unless the step tests the limit itself (retry_limit=False), a start refused for
+        that reason is retried for up to 30 s, on both servers alike."""
         kw.setdefault("namespace", self.name)
-        try:
-            await self.ws.start_batch_operation(StartBatchOperationRequest(**kw))
-            return "OK"
-        except RPCError as e:
-            return err(e)
+        deadline = time.time() + 30
+        while True:
+            try:
+                await self.ws.start_batch_operation(StartBatchOperationRequest(**kw))
+                return "OK"
+            except RPCError as e:
+                busy = (
+                    e.status.name == "RESOURCE_EXHAUSTED" and "Max concurrent batch operations is reached" in e.message
+                )
+                if not (retry_limit and busy and time.time() < deadline):
+                    return err(e)
+            await asyncio.sleep(0.5)
 
     async def describe(self, job: str):
         try:
@@ -916,6 +928,7 @@ async def s_limits_and_stop(c):
     )
     await asyncio.sleep(1.5)
     out["second job while one runs"] = await ns.batch(
+        retry_limit=False,
         job_id="second",
         reason="r",
         visibility_query="WorkflowType='W'",

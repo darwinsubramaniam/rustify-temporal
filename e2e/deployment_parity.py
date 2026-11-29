@@ -21,7 +21,7 @@ from google.protobuf.json_format import MessageToDict
 from temporalio.api.common.v1 import Payload
 from temporalio.api.compute.v1 import ComputeConfig, ComputeConfigScalingGroup, ComputeConfigScalingGroupUpdate
 from temporalio.api.deployment.v1 import WorkerDeploymentOptions, WorkerDeploymentVersion
-from temporalio.api.enums.v1 import TaskQueueKind, WorkerVersioningMode
+from temporalio.api.enums.v1 import TaskQueueKind, TaskQueueType, WorkerVersioningMode
 from temporalio.api.taskqueue.v1 import TaskQueue
 from temporalio.api.workflowservice.v1 import (
     CreateWorkerDeploymentRequest,
@@ -136,6 +136,7 @@ class D:
     """Calls on one deployment."""
 
     def __init__(self, c, name: str, namespace: str | None = None):
+        self._c = c
         self.ws = c.workflow_service
         self.name = name
         self.ns = namespace or ns()
@@ -227,7 +228,57 @@ class D:
             )
         )
 
+    async def propagated(self, synced: list[str]):
+        """Wait until a routing change has reached the task queues it syncs to. The Go server
+        answers SetCurrent/SetRamping before the routing config is propagated to every task
+        queue and type of the versions involved (an asynchronous user-data sync); rustify
+        applies it at once. Either way the describes that follow see the settled state. On a
+        timeout the steps record whatever the queues show, so a real difference still shows."""
+        d = await self.describe()
+        rc = d.get("workerDeploymentInfo", {}).get("routingConfig", {})
+        want = (
+            rc.get("currentVersion", ""),
+            rc.get("rampingVersion", ""),
+            rc.get("rampingVersionPercentage", 0),
+        )
+        builds = {v[len(self.name) + 1 :] for v in synced if v.startswith(self.name + ".")}
+        queues = set()
+        for b in builds:
+            info = (await self.describe_version(b)).get("workerDeploymentVersionInfo", {})
+            for q in info.get("taskQueueInfos", []):
+                queues.add((q["name"], q["type"]))
+        deadline = time.monotonic() + 30
+        for name, kind in sorted(queues):
+            while True:
+                vi = await dtq(self._c, name, TaskQueueType.Value(kind), namespace=self.ns) or {}
+                got = (
+                    (
+                        vi.get("currentVersion", ""),
+                        vi.get("rampingVersion", ""),
+                        vi.get("rampingVersionPercentage", 0),
+                    )
+                    if isinstance(vi, dict)
+                    else None
+                )
+                if got == want or time.monotonic() > deadline:
+                    if got != want:
+                        print(f"routing of {self.name} not on {name}/{kind}: {got} != {want}", file=sys.stderr)
+                    break
+                await asyncio.sleep(0.2)
+
+    def synced_by(self, cur: str, ramp: str, requested: str, setting_current: bool) -> list[str]:
+        """The versions whose task queues a routing change syncs to, as the Go deployment
+        workflow picks them: the new and the previous current version; the new and the previous
+        ramping version, or the current version when the ramp is unversioned."""
+        if setting_current:
+            return [requested, cur]
+        if not requested:
+            return [ramp] if ramp not in ("", "__unversioned__") else [cur]
+        out = [requested] if requested != "__unversioned__" else [cur]
+        return out + ([ramp] if ramp not in ("", "__unversioned__", requested) else [])
+
     async def set_current(self, build: str = "", **kw):
+        cur, ramp = self.cur, self.ramp[0]
         r = await call(
             self.ws.set_worker_deployment_current_version(
                 SetWorkerDeploymentCurrentVersionRequest(
@@ -235,7 +286,11 @@ class D:
                 )
             )
         )
-        return self.fix_previous(r, f"{self.name}.{build}" if build else "__unversioned__")
+        requested = f"{self.name}.{build}" if build else "__unversioned__"
+        r = self.fix_previous(r, requested)
+        if "code" not in r:
+            await self.propagated(self.synced_by(cur, ramp, requested, True))
+        return r
 
     async def set_current_raw(self, build: str = "", **kw):
         return await raw(
@@ -247,6 +302,7 @@ class D:
         )
 
     async def set_ramping(self, build: str = "", pct: float = 0, **kw):
+        cur, ramp = self.cur, self.ramp[0]
         r = await call(
             self.ws.set_worker_deployment_ramping_version(
                 SetWorkerDeploymentRampingVersionRequest(
@@ -255,7 +311,10 @@ class D:
             )
         )
         requested = f"{self.name}.{build}" if build else ("__unversioned__" if pct > 0 else "")
-        return self.fix_previous(r, requested, float(pct))
+        r = self.fix_previous(r, requested, float(pct))
+        if "code" not in r:
+            await self.propagated(self.synced_by(cur, ramp, requested, False))
+        return r
 
     async def set_manager(self, identity: str, manager: str | None = None, self_: bool = False, **kw):
         req = SetWorkerDeploymentManagerRequest(namespace=self.ns, deployment_name=self.name, identity=identity, **kw)
