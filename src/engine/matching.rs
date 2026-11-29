@@ -17,6 +17,8 @@ use super::*;
 pub const NUM_PARTITIONS: i32 = 4;
 /// `matching.PollerHistoryTTL`.
 const POLLER_TTL_MS: i64 = 5 * 60_000;
+/// How often a queue's expired pollers are dropped.
+const POLLER_PURGE_MS: i64 = 60_000;
 /// `matching.TaskQueueInfoByBuildIdTTL`: how long DescribeTaskQueue keeps stats and enhanced answers.
 const DESCRIBE_CACHE_MS: i64 = 5_000;
 /// How long a shut-down worker's polls are refused (`shutdownWorkersCacheTTL`).
@@ -190,39 +192,84 @@ pub struct PollerMeta {
     pub deployment_options: Option<crate::proto::temporal::api::deployment::v1::WorkerDeploymentOptions>,
 }
 
-/// A task waiting in the backlog (kept in step with `Queue::tasks`).
-#[derive(Clone)]
-struct Backlogged {
+/// A task added to a queue whose priority isn't known yet (a run being changed is out of the run
+/// map while its task is added), in the order added.
+struct Incoming {
+    task: TaskRef,
     at_ms: i64,
-    run_id: Option<String>,
-    scheduled_id: i64,
-    query: bool,
-    /// The task's priority key, once known (a run being changed isn't in the run map yet when
-    /// its task is added, so this is filled in later).
-    pri: Option<i32>,
 }
 
-/// Matching-side state of one queue, beyond its tasks.
+/// A task in a priority subqueue.
+struct Queued {
+    task: TaskRef,
+    /// When the task became due (its schedule time, kept across restarts): the backlog age.
+    due_ms: i64,
+    /// Queries are handed out like tasks but aren't backlog (the Go server never stores them).
+    query: bool,
+}
+
+#[derive(Default)]
+struct Subqueue {
+    q: VecDeque<Queued>,
+    /// Due times of the entries that are tasks, not queries (the oldest gives the backlog age).
+    due: BTreeMap<i64, usize>,
+}
+
+impl Subqueue {
+    fn push(&mut self, item: Queued) {
+        if !item.query {
+            *self.due.entry(item.due_ms).or_default() += 1;
+        }
+        self.q.push_back(item);
+    }
+
+    fn pop(&mut self) -> Option<Queued> {
+        let item = self.q.pop_front()?;
+        if !item.query
+            && let Some(n) = self.due.get_mut(&item.due_ms)
+        {
+            *n -= 1;
+            if *n == 0 {
+                self.due.remove(&item.due_ms);
+            }
+        }
+        Some(item)
+    }
+
+    fn tasks(&self) -> usize {
+        self.due.values().sum()
+    }
+}
+
+/// Matching-side state of one queue: its tasks by priority, pollers and rates.
 #[derive(Default)]
 pub struct QueueInfo {
     pub pollers: HashMap<String, PollerMeta>,
-    backlog: VecDeque<Backlogged>,
-    /// Priority keys this queue has seen (its subqueues on the Go server).
+    incoming: VecDeque<Incoming>,
+    /// Priority key -> tasks, oldest first (the Go server's subqueues).
+    subqueues: BTreeMap<i32, Subqueue>,
+    /// Priority keys this queue has seen.
     priorities: BTreeSet<i32>,
-    added: VecDeque<Backlogged>,
+    added: VecDeque<(i64, i32)>,
     dispatched: VecDeque<(i64, i32)>,
     /// The rate the last poller asked for (activity pollers' max_tasks_per_second).
     pub worker_rps: Option<f64>,
+    last_poller_purge_ms: i64,
 }
 
 impl QueueInfo {
     fn trim(&mut self, now: i64) {
-        while self.added.front().is_some_and(|b| b.at_ms < now - RATE_WINDOW_MS) {
+        while self.added.front().is_some_and(|(t, _)| *t < now - RATE_WINDOW_MS) {
             self.added.pop_front();
         }
         while self.dispatched.front().is_some_and(|(t, _)| *t < now - RATE_WINDOW_MS) {
             self.dispatched.pop_front();
         }
+    }
+
+    /// Tasks waiting, queries included (the backlog hint a poll response carries).
+    pub fn len(&self) -> usize {
+        self.incoming.len() + self.subqueues.values().map(|s| s.q.len()).sum::<usize>()
     }
 }
 
@@ -269,10 +316,18 @@ impl TqState {
         self.shutdown_workers.contains_key(key)
     }
 
-    fn cache_get(&mut self, key: &str) -> Option<Cached> {
+    /// Drop expired describe answers (once per DescribeTaskQueue).
+    fn cache_purge(&mut self) {
         let now = now_ms();
         self.cache.retain(|_, (t, _)| *t + DESCRIBE_CACHE_MS > now);
-        self.cache.get(key).map(|(_, v)| v.clone())
+    }
+
+    fn cache_get(&self, key: &str) -> Option<Cached> {
+        let now = now_ms();
+        self.cache
+            .get(key)
+            .filter(|(t, _)| *t + DESCRIBE_CACHE_MS > now)
+            .map(|(_, v)| v.clone())
     }
 
     fn cache_put(&mut self, key: String, v: Cached) {
@@ -342,117 +397,117 @@ fn go_zero_time() -> prost_types::Timestamp {
 impl Inner {
     // ---------------- queue bookkeeping (called by the engine) ----------------
 
-    /// Record a task added to a queue (from `enqueue`).
-    pub(crate) fn note_enqueued(&mut self, ns: &str, name: &str, kind: QKind, t: &TaskRef) {
-        let now = now_ms();
-        let (run_id, scheduled_id, query) = match t {
-            TaskRef::Wft { run_id, scheduled_id } => (Some(run_id.clone()), *scheduled_id, false),
-            TaskRef::Activity {
-                run_id, scheduled_id, ..
-            } => (Some(run_id.clone()), *scheduled_id, false),
-            TaskRef::Query { .. } => (None, 0, true),
-        };
-        let pri = self.task_priority(ns, run_id.as_deref(), scheduled_id, kind);
-        let b = Backlogged {
-            at_ms: now,
-            run_id,
-            scheduled_id,
-            query,
-            pri,
-        };
+    /// Add a task to a queue (from `enqueue`). Its priority is looked up on the next poll or
+    /// describe, once the change that added it is done.
+    pub(crate) fn note_enqueued(&mut self, ns: &str, name: &str, kind: QKind, task: TaskRef) {
         let q = self.queue(ns, name, kind);
-        if !query {
-            if let Some(p) = pri {
-                q.info.priorities.insert(p);
-            }
-            q.info.added.push_back(b.clone());
-            q.info.trim(now);
-        }
-        q.info.backlog.push_back(b);
+        q.info.incoming.push_back(Incoming { task, at_ms: now_ms() });
     }
 
-    /// Fill in the priority keys of a queue's tasks that weren't known when they were added.
-    fn resolve_priorities(&mut self, ns: &str, name: &str, kind: QKind) {
-        let Some(q) = self.queues.get(&(ns.to_string(), name.to_string(), kind)) else {
-            return;
-        };
-        let pending = |list: &VecDeque<Backlogged>, added: bool| {
-            list.iter()
-                .enumerate()
-                .filter(|(_, b)| b.pri.is_none() && !b.query)
-                .map(|(i, b)| (added, i, b.run_id.clone(), b.scheduled_id))
-                .collect::<Vec<_>>()
-        };
-        let mut todo = pending(&q.info.backlog, false);
-        todo.extend(pending(&q.info.added, true));
-        if todo.is_empty() {
+    /// Put the queue's new tasks in their priority subqueues: each task's priority and due time
+    /// are looked up once. Tasks pushed straight onto `Queue::tasks` count as new too.
+    fn settle(&mut self, ns: &str, name: &str, kind: QKind) {
+        let key = (ns.to_string(), name.to_string(), kind);
+        let Some(q) = self.queues.get_mut(&key) else { return };
+        let now = now_ms();
+        let mut incoming = std::mem::take(&mut q.info.incoming);
+        incoming.extend(q.tasks.drain(..).map(|task| Incoming { task, at_ms: now }));
+        if incoming.is_empty() {
             return;
         }
-        let found: Vec<(bool, usize, i32)> = todo
+        let placed: Vec<(i32, Queued, i64)> = incoming
             .into_iter()
-            .filter_map(|(added, i, run_id, sid)| {
-                self.task_priority(ns, run_id.as_deref(), sid, kind)
-                    .map(|p| (added, i, p))
+            .map(|i| {
+                let (pri, due) = self.task_meta(ns, &i.task, kind);
+                let query = matches!(i.task, TaskRef::Query { .. });
+                let due_ms = due.filter(|d| *d > 0).map_or(i.at_ms, |d| d.min(i.at_ms));
+                (
+                    pri,
+                    Queued {
+                        task: i.task,
+                        due_ms,
+                        query,
+                    },
+                    i.at_ms,
+                )
             })
             .collect();
-        let q = self.queue(ns, name, kind);
-        for (added, i, p) in found {
-            let list = if added { &mut q.info.added } else { &mut q.info.backlog };
-            if let Some(b) = list.get_mut(i) {
-                b.pri = Some(p);
-            }
-            q.info.priorities.insert(p);
+        let q = self.queues.get_mut(&key).expect("present");
+        for (pri, item, at) in placed {
+            q.info.priorities.insert(pri);
+            q.info.added.push_back((at, pri));
+            q.info.subqueues.entry(pri).or_default().push(item);
         }
+        q.info.trim(now);
     }
 
     /// Take the next task of a queue: the oldest of the highest priority (lowest key), as the
     /// Go server's priority matcher does. Counted as dispatched.
     pub(crate) fn pop_task(&mut self, ns: &str, name: &str, kind: QKind) -> Option<TaskRef> {
-        self.resolve_priorities(ns, name, kind);
-        let q = self.queue(ns, name, kind);
-        if q.info.backlog.len() != q.tasks.len() {
-            // Not expected; keep the two lists in step rather than misattribute.
-            q.info.backlog.clear();
-            q.info.backlog.extend(q.tasks.iter().map(|_| Backlogged {
-                at_ms: now_ms(),
-                run_id: None,
-                scheduled_id: 0,
-                query: false,
-                pri: None,
-            }));
+        self.settle(ns, name, kind);
+        let q = self.queues.get_mut(&(ns.to_string(), name.to_string(), kind))?;
+        let mut entry = q.info.subqueues.first_entry()?;
+        let pri = *entry.key();
+        let sq = entry.get_mut();
+        let item = sq.pop()?;
+        if sq.q.is_empty() {
+            entry.remove();
         }
-        let idx = q
-            .info
-            .backlog
-            .iter()
-            .enumerate()
-            .min_by_key(|(i, b)| (b.pri.unwrap_or(DEFAULT_PRIORITY_KEY), *i))
-            .map(|(i, _)| i)?;
-        let t = q.tasks.remove(idx)?;
-        let b = q.info.backlog.remove(idx);
-        if let Some(b) = b.filter(|b| !b.query) {
-            let pri = b.pri.unwrap_or(DEFAULT_PRIORITY_KEY);
-            let now = now_ms();
-            q.info.priorities.insert(pri);
-            q.info.dispatched.push_back((now, pri));
-            q.info.trim(now);
-        }
-        Some(t)
+        let now = now_ms();
+        q.info.dispatched.push_back((now, pri));
+        q.info.trim(now);
+        Some(item.task)
     }
 
-    /// A task's priority key: the activity's own, else its run's.
-    fn task_priority(&self, ns: &str, run_id: Option<&str>, scheduled_id: i64, kind: QKind) -> Option<i32> {
-        let ex = self.execs.get(&(ns.to_string(), run_id?.to_string()))?;
-        if kind == QKind::Activity
-            && let Some(k) =
-                ex.s.activities
-                    .get(&scheduled_id)
+    /// How many tasks wait in a queue (queries included).
+    pub(crate) fn backlog_len(&mut self, ns: &str, name: &str, kind: QKind) -> usize {
+        let q = self.queue(ns, name, kind);
+        q.tasks.len() + q.info.len()
+    }
+
+    /// A task's priority key (the activity's own, else its run's) and when it became due (the
+    /// stored schedule time, which survives restarts).
+    fn task_meta(&self, ns: &str, t: &TaskRef, kind: QKind) -> (i32, Option<i64>) {
+        let (run_id, sid) = match t {
+            TaskRef::Wft { run_id, scheduled_id } => (run_id.clone(), *scheduled_id),
+            TaskRef::Activity {
+                run_id, scheduled_id, ..
+            } => (run_id.clone(), *scheduled_id),
+            TaskRef::Query { query_id } => match self.queries.get(query_id) {
+                Some(q) => (q.key.1.clone(), 0),
+                None => return (DEFAULT_PRIORITY_KEY, None),
+            },
+        };
+        let Some(ex) = self.execs.get(&(ns.to_string(), run_id)) else {
+            return (DEFAULT_PRIORITY_KEY, None);
+        };
+        let run_pri = key_of(&ex.s.priority).unwrap_or(DEFAULT_PRIORITY_KEY);
+        match t {
+            TaskRef::Activity { .. } if kind == QKind::Activity => {
+                let a = ex.s.activities.get(&sid);
+                let pri = a
                     .and_then(|a| a.attrs.as_ref())
                     .and_then(|a| key_of(&a.priority))
-        {
-            return Some(k);
+                    .unwrap_or(run_pri);
+                let due = a.map(|a| {
+                    if a.attempt_scheduled_ms > 0 {
+                        a.attempt_scheduled_ms
+                    } else {
+                        a.scheduled_ms
+                    }
+                });
+                (pri, due)
+            }
+            TaskRef::Wft { scheduled_id, .. } => {
+                let due =
+                    ex.s.wft
+                        .as_ref()
+                        .filter(|w| w.scheduled_id == *scheduled_id)
+                        .map(|w| w.scheduled_ms);
+                (run_pri, due)
+            }
+            _ => (run_pri, None),
         }
-        Some(key_of(&ex.s.priority).unwrap_or(DEFAULT_PRIORITY_KEY))
     }
 
     /// Record a poll (when it starts and when it ends): the poller's identity, the rate it asked
@@ -460,10 +515,19 @@ impl Inner {
     pub(crate) fn note_poll(&mut self, ns: &str, name: &str, kind: QKind, identity: &str, meta: PollerMeta) {
         let q = self.queue(ns, name, kind);
         q.info.worker_rps = meta.rate_per_second;
+        let now = now_ms();
+        // Go's poller history is a TTL cache: forget pollers not seen for 5 minutes.
+        if now - q.info.last_poller_purge_ms >= POLLER_PURGE_MS {
+            q.info.last_poller_purge_ms = now;
+            let cutoff = now - POLLER_TTL_MS;
+            q.pollers.retain(|_, t| *t > cutoff);
+            let Queue { pollers, info, .. } = q;
+            info.pollers.retain(|id, _| pollers.contains_key(id));
+        }
         if identity.is_empty() {
             return;
         }
-        q.pollers.insert(identity.to_string(), now_ms());
+        q.pollers.insert(identity.to_string(), now);
         q.info.pollers.insert(identity.to_string(), meta);
     }
 
@@ -517,7 +581,7 @@ impl Inner {
         let mut out: HashMap<i32, taskqueue::TaskQueueStats> = HashMap::new();
         out.insert(DEFAULT_PRIORITY_KEY, zero_stats());
         let Some(kind) = kind else { return out };
-        self.resolve_priorities(ns, name, kind);
+        self.settle(ns, name, kind);
         let Some(q) = self.queues.get(&(ns.to_string(), name.to_string(), kind)) else {
             return out;
         };
@@ -525,20 +589,18 @@ impl Inner {
         for p in &q.info.priorities {
             out.entry(*p).or_insert_with(zero_stats);
         }
-        for b in q.info.backlog.iter().filter(|b| !b.query) {
-            let pri = b.pri.unwrap_or(DEFAULT_PRIORITY_KEY);
-            let s = out.entry(pri).or_insert_with(zero_stats);
-            s.approximate_backlog_count += 1;
-            let age = now - b.at_ms;
-            if age > dur_ms(&s.approximate_backlog_age) {
-                s.approximate_backlog_age = Some(dur_from_ms(age));
+        for (pri, sq) in &q.info.subqueues {
+            let s = out.entry(*pri).or_insert_with(zero_stats);
+            s.approximate_backlog_count = sq.tasks() as i64;
+            if let Some((oldest, _)) = sq.due.first_key_value() {
+                s.approximate_backlog_age = Some(dur_from_ms((now - oldest).max(0)));
             }
         }
+        // Queries count in the rates (as on the Go server), not in the backlog.
         let secs = RATE_WINDOW_MS as f32 / 1000.0;
-        for b in &q.info.added {
-            if b.at_ms >= now - RATE_WINDOW_MS {
-                let pri = b.pri.unwrap_or(DEFAULT_PRIORITY_KEY);
-                out.entry(pri).or_insert_with(zero_stats).tasks_add_rate += 1.0 / secs;
+        for (t, pri) in &q.info.added {
+            if *t >= now - RATE_WINDOW_MS {
+                out.entry(*pri).or_insert_with(zero_stats).tasks_add_rate += 1.0 / secs;
             }
         }
         for (t, pri) in &q.info.dispatched {
@@ -549,9 +611,12 @@ impl Inner {
         out
     }
 
-    fn backlog_count(&self, ns: &str, name: &str, kind: Option<QKind>) -> i64 {
-        kind.and_then(|k| self.queues.get(&(ns.to_string(), name.to_string(), k)))
-            .map(|q| q.info.backlog.iter().filter(|b| !b.query).count() as i64)
+    fn backlog_count(&mut self, ns: &str, name: &str, kind: Option<QKind>) -> i64 {
+        let Some(kind) = kind else { return 0 };
+        self.settle(ns, name, kind);
+        self.queues
+            .get(&(ns.to_string(), name.to_string(), kind))
+            .map(|q| q.info.subqueues.values().map(|s| s.tasks()).sum::<usize>() as i64)
             .unwrap_or(0)
     }
 
@@ -575,6 +640,7 @@ impl Inner {
         use enums::DescribeTaskQueueMode as Mode;
         let ns = r.namespace.clone();
         self.ns_id(&ns)?;
+        self.tq.cache_purge();
         let enhanced = r.api_mode == Mode::Enhanced as i32;
         let tq = normalize_and_validate(&mut r.task_queue, enhanced)?;
         if r.task_queue_type == 0 || enhanced {
@@ -1086,6 +1152,118 @@ mod tests {
             .unwrap();
         let t1 = again.queue_rate_limit.unwrap().metadata.unwrap().update_time;
         assert!(t1.map(|t| (t.seconds, t.nanos)) >= t0.map(|t| (t.seconds, t.nanos)));
+        drop(e);
+        for suffix in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(format!("{path}{suffix}"));
+        }
+    }
+
+    fn start(e: &Engine, wid: &str, queue: &str, priority_key: i32) {
+        e.op(|i| {
+            i.start_workflow(wsv1::StartWorkflowExecutionRequest {
+                namespace: "default".into(),
+                workflow_id: wid.into(),
+                workflow_type: Some(common::WorkflowType { name: "W".into() }),
+                task_queue: Some(tq(queue, 1)),
+                request_id: wid.into(),
+                priority: (priority_key > 0).then(|| common::Priority {
+                    priority_key,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            })
+        })
+        .unwrap();
+    }
+
+    fn temp_db() -> String {
+        std::env::temp_dir()
+            .join(format!("rustify-tq-{}", uuid::Uuid::new_v4()))
+            .to_string_lossy()
+            .to_string()
+    }
+
+    fn stats(e: &Engine, name: &str) -> wsv1::DescribeTaskQueueResponse {
+        e.op(|i| {
+            i.describe_task_queue(wsv1::DescribeTaskQueueRequest {
+                namespace: "default".into(),
+                task_queue: Some(tq(name, 0)),
+                report_stats: true,
+                ..Default::default()
+            })
+        })
+        .unwrap()
+    }
+
+    #[test]
+    fn priority_order_and_stats() {
+        let e = Engine::open(Store::open(":memory:").unwrap()).unwrap();
+        start(&e, "p3a", "pq", 0);
+        start(&e, "p1", "pq", 1);
+        start(&e, "p3b", "pq", 0);
+        start(&e, "p5", "pq", 5);
+        let d = stats(&e, "pq");
+        let count = |k: i32| d.stats_by_priority_key[&k].approximate_backlog_count;
+        assert_eq!((count(1), count(3), count(5)), (1, 2, 1));
+        assert_eq!(d.stats.unwrap().approximate_backlog_count, 4);
+        let order: Vec<String> = (0..4)
+            .map(|_| {
+                let r = e.op(|i| i.take_wft("default", "pq", "w")).unwrap().unwrap();
+                r.workflow_execution.unwrap().workflow_id
+            })
+            .collect();
+        assert_eq!(order, ["p1", "p3a", "p3b", "p5"]);
+        assert_eq!(e.lock().backlog_len("default", "pq", QKind::Workflow), 0);
+    }
+
+    #[test]
+    fn large_backlog_drains_in_linear_time() {
+        let e = Engine::open(Store::open(":memory:").unwrap()).unwrap();
+        let n = 200_000;
+        let mut g = e.lock();
+        for i in 0..n {
+            g.enqueue(
+                "default",
+                "big",
+                QKind::Workflow,
+                TaskRef::Wft {
+                    run_id: format!("r{i}"),
+                    scheduled_id: 2,
+                },
+            );
+        }
+        let t0 = std::time::Instant::now();
+        let mut popped = 0;
+        while let Some(t) = g.pop_task("default", "big", QKind::Workflow) {
+            if popped == 0 {
+                assert!(
+                    matches!(t, TaskRef::Wft { ref run_id, .. } if run_id == "r0"),
+                    "FIFO within a priority"
+                );
+            }
+            popped += 1;
+        }
+        assert_eq!(popped, n);
+        // Quadratic work would take minutes here.
+        assert!(t0.elapsed() < std::time::Duration::from_secs(10), "{:?}", t0.elapsed());
+    }
+
+    #[test]
+    fn backlog_age_survives_restart() {
+        let path = temp_db();
+        {
+            let e = Engine::open(Store::open(&path).unwrap()).unwrap();
+            start(&e, "aged", "ageq", 0);
+            // Pretend the task has waited an hour.
+            let mut g = e.lock();
+            let key = g.resolve("default", "aged", "").unwrap();
+            g.execs.get_mut(&key).unwrap().s.wft.as_mut().unwrap().scheduled_ms -= 3_600_000;
+            g.dirty.insert(key);
+            g.commit().unwrap();
+        }
+        let e = Engine::open(Store::open(&path).unwrap()).unwrap();
+        let age = dur_ms(&stats(&e, "ageq").stats.unwrap().approximate_backlog_age);
+        assert!(age >= 3_599_000, "backlog age after restart: {age} ms");
         drop(e);
         for suffix in ["", "-wal", "-shm"] {
             let _ = std::fs::remove_file(format!("{path}{suffix}"));

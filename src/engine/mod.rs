@@ -555,10 +555,8 @@ impl Inner {
     }
 
     pub fn enqueue(&mut self, ns: &str, name: &str, kind: QKind, t: TaskRef) {
-        self.note_enqueued(ns, name, kind, &t);
-        let q = self.queue(ns, name, kind);
-        q.tasks.push_back(t);
-        q.notify.notify_waiters();
+        self.note_enqueued(ns, name, kind, t);
+        self.queue(ns, name, kind).notify.notify_waiters();
     }
 
     // ---------- timers ----------
