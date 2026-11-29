@@ -4,9 +4,10 @@
 //! are filtered with the same SQL-like query language (`TaskQueue = 'a' AND HeartbeatTime > ...`).
 //!
 //! Like the Go server, a query that doesn't parse is an error, while a condition that can't be
-//! evaluated (unknown field, wrong operator or value type) just doesn't match.
+//! evaluated (unknown field, wrong operator or value type) just doesn't match. The parser has the
+//! Go parser's limits (200 nesting levels, AST depth under 1000), so a parsed query is shallow.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use serde::{Deserialize, Serialize};
 use tonic::Status;
@@ -16,6 +17,12 @@ use crate::util::*;
 
 /// `matching.workerRegistryEntryTTL`.
 const ENTRY_TTL_MS: i64 = 5 * 60_000;
+/// `matching.workerRegistryEvictionInterval`.
+const EVICTION_INTERVAL_MS: i64 = 60_000;
+/// `matching.workerRegistryMaxEntries`.
+const MAX_ENTRIES: usize = 1_000_000;
+/// `matching.workerRegistryMinEvictAge`: entries younger than this survive capacity eviction.
+const MIN_EVICT_AGE_MS: i64 = 60_000;
 const SYSTEM_TQ_PREFIX: &str = "temporal-sys-";
 
 struct Entry {
@@ -28,6 +35,9 @@ struct Entry {
 pub struct Registry {
     /// namespace -> worker instance key -> entry. A namespace appears once it got a heartbeat call.
     ns: HashMap<String, HashMap<String, Entry>>,
+    total: usize,
+    last_evict_ms: i64,
+    max_entries: Option<usize>,
 }
 
 #[derive(Serialize, Deserialize, Default)]
@@ -37,10 +47,41 @@ struct PageToken {
 }
 
 impl Registry {
-    fn evict(&mut self) {
-        let cutoff = now_ms() - ENTRY_TTL_MS;
+    /// Go's evictLoop: drop entries past the TTL, then the oldest ones (but none younger than the
+    /// minimum evict age) while over capacity.
+    fn evict(&mut self, now: i64) {
+        self.last_evict_ms = now;
+        let cutoff = now - ENTRY_TTL_MS;
         for m in self.ns.values_mut() {
             m.retain(|_, e| e.last_seen_ms >= cutoff);
+        }
+        self.total = self.ns.values().map(|m| m.len()).sum();
+        let max = self.max_entries.unwrap_or(MAX_ENTRIES);
+        if self.total > max {
+            let threshold = now - MIN_EVICT_AGE_MS;
+            let mut old: Vec<(i64, String, String)> = self
+                .ns
+                .iter()
+                .flat_map(|(ns, m)| {
+                    m.iter()
+                        .filter(|(_, e)| e.last_seen_ms < threshold)
+                        .map(|(k, e)| (e.last_seen_ms, ns.clone(), k.clone()))
+                })
+                .collect();
+            old.sort();
+            for (_, ns, k) in old.into_iter().take(self.total - max) {
+                if let Some(m) = self.ns.get_mut(&ns) {
+                    m.remove(&k);
+                    self.total -= 1;
+                }
+            }
+        }
+    }
+
+    fn evict_due(&mut self) {
+        let now = now_ms();
+        if now - self.last_evict_ms >= EVICTION_INTERVAL_MS {
+            self.evict(now);
         }
     }
 
@@ -49,45 +90,51 @@ impl Registry {
         let m = self.ns.entry(ns.to_string()).or_default();
         for hb in heartbeats {
             if hb.status == enums::WorkerStatus::Shutdown as i32 {
-                m.remove(&hb.worker_instance_key);
+                if m.remove(&hb.worker_instance_key).is_some() {
+                    self.total -= 1;
+                }
                 continue;
             }
             let system = hb.task_queue.starts_with(SYSTEM_TQ_PREFIX);
-            m.insert(
-                hb.worker_instance_key.clone(),
-                Entry {
-                    hb,
-                    last_seen_ms: now,
-                    system,
-                },
-            );
+            let key = hb.worker_instance_key.clone();
+            let e = Entry {
+                hb,
+                last_seen_ms: now,
+                system,
+            };
+            if m.insert(key, e).is_none() {
+                self.total += 1;
+            }
         }
+        self.evict_due();
     }
 
-    fn filter(&mut self, ns: &str, query: &str, include_system: bool) -> R<Vec<worker_pb::WorkerHeartbeat>> {
-        let q = if query.is_empty() {
-            None
-        } else {
-            Some(parse_query(query)?)
-        };
-        self.evict();
+    fn filter(&mut self, ns: &str, q: Option<&Query>, include_system: bool) -> Vec<worker_pb::WorkerHeartbeat> {
+        // Reads see exact expiry, as if the Go eviction loop had just run.
+        self.evict(now_ms());
         let mut out: Vec<worker_pb::WorkerHeartbeat> = self
             .ns
             .get(ns)
             .map(|m| {
                 m.values()
                     .filter(|e| include_system || !e.system)
-                    .filter(|e| q.as_ref().is_none_or(|q| eval(q, &e.hb) == Ok(true)))
+                    .filter(|e| q.is_none_or(|q| eval(&q.0, &e.hb) == Ok(true)))
                     .map(|e| e.hb.clone())
                     .collect()
             })
             .unwrap_or_default();
         out.sort_by(|a, b| a.worker_instance_key.cmp(&b.worker_instance_key));
-        Ok(out)
+        out
     }
 
-    pub fn list(&mut self, ns: &str, r: &wsv1::ListWorkersRequest) -> R<(Vec<worker_pb::WorkerHeartbeat>, Vec<u8>)> {
-        let workers = self.filter(ns, &r.query, r.include_system_workers)?;
+    /// ListWorkers, with the request's query already parsed ([`parse`]).
+    pub fn list(
+        &mut self,
+        ns: &str,
+        r: &wsv1::ListWorkersRequest,
+        q: Option<&Query>,
+    ) -> R<(Vec<worker_pb::WorkerHeartbeat>, Vec<u8>)> {
+        let workers = self.filter(ns, q, r.include_system_workers);
         if workers.is_empty() || (r.page_size == 0 && r.next_page_token.is_empty()) {
             return Ok((workers, vec![]));
         }
@@ -122,12 +169,12 @@ impl Registry {
         Ok((page, token))
     }
 
-    pub fn count(&mut self, ns: &str, query: &str, include_system: bool) -> R<i64> {
-        Ok(self.filter(ns, query, include_system)?.len() as i64)
+    pub fn count(&mut self, ns: &str, q: Option<&Query>, include_system: bool) -> i64 {
+        self.filter(ns, q, include_system).len() as i64
     }
 
     pub fn describe(&mut self, ns: &str, ns_id: &str, key: &str) -> R<worker_pb::WorkerHeartbeat> {
-        self.evict();
+        self.evict(now_ms());
         let m = self.ns.get(ns).ok_or_else(|| namespace_not_found(ns_id))?;
         m.get(key)
             .map(|e| e.hb.clone())
@@ -159,6 +206,12 @@ pub fn list_info(hb: &worker_pb::WorkerHeartbeat) -> worker_pb::WorkerListInfo {
 
 /// What the Go server's SQL parser prepends to the filter; error positions count from its start.
 const PREFIX: &str = "select * from table1 where ";
+/// The Go parser's nesting limit (parentheses, NOT, unary operators).
+const MAX_NESTING: usize = 200;
+/// The Go parser's AST depth limit (`maxASTDepth`); the WHERE expression sits one level below
+/// the statement, so its subtree must stay under this minus one.
+const MAX_AST_DEPTH: usize = 1000;
+const MAX_WHERE_HEIGHT: usize = MAX_AST_DEPTH - 1;
 
 const KEYWORDS: &str = "accessible add against all alter analyze and as asc asensitive auto_increment before begin \
 between bigint binary _binary bit blob bool boolean both by call cascade case cast change char character charset \
@@ -227,21 +280,57 @@ fn is_letter(c: u8) -> bool {
     c.is_ascii_alphabetic() || c == b'_' || c == b'@'
 }
 
-fn lex(src: &str) -> Vec<Token> {
-    let b = src.as_bytes();
-    let mut i = 0;
-    let mut out = vec![];
-    let kw: std::collections::HashSet<&str> = KEYWORDS.split_whitespace().collect();
-    loop {
-        while i < b.len() && matches!(b[i], b' ' | b'\n' | b'\r' | b'\t') {
-            i += 1;
+/// Go's tokenizer, producing one token at a time.
+struct Lexer<'a> {
+    src: &'a str,
+    i: usize,
+    kw: HashSet<&'static str>,
+}
+
+impl Lexer<'_> {
+    /// Skip blanks and comments (`-- ...`, `# ...`, `/* ... */`); an unterminated comment comes
+    /// back as its text.
+    fn skip(&mut self) -> Result<(), String> {
+        let b = self.src.as_bytes();
+        loop {
+            while self.i < b.len() && matches!(b[self.i], b' ' | b'\n' | b'\r' | b'\t') {
+                self.i += 1;
+            }
+            let rest = &b[self.i..];
+            if rest.starts_with(b"--") || rest.starts_with(b"#") {
+                while self.i < b.len() && b[self.i] != b'\n' {
+                    self.i += 1;
+                }
+            } else if rest.starts_with(b"/*") {
+                match self.src[self.i + 2..].find("*/") {
+                    Some(o) => self.i += 2 + o + 2,
+                    None => {
+                        let text = self.src[self.i..].to_string();
+                        self.i = b.len();
+                        return Err(text);
+                    }
+                }
+            } else {
+                return Ok(());
+            }
         }
+    }
+
+    fn next_token(&mut self) -> Token {
+        let src = self.src;
+        let b = src.as_bytes();
+        if let Err(comment) = self.skip() {
+            return Token {
+                tok: Tok::Lex(comment),
+                pos: b.len() + 1,
+            };
+        }
+        let mut i = self.i;
         if i >= b.len() {
-            out.push(Token {
+            return Token {
                 tok: Tok::Eof,
                 pos: b.len() + 1,
-            });
-            return out;
+            };
         }
         let start = i;
         let c = b[i];
@@ -251,7 +340,7 @@ fn lex(src: &str) -> Vec<Token> {
             }
             let word = &src[start..i];
             let lower = word.to_ascii_lowercase();
-            if kw.contains(lower.as_str()) {
+            if self.kw.contains(lower.as_str()) {
                 Tok::Kw(lower)
             } else {
                 Tok::Id(word.to_string())
@@ -371,7 +460,8 @@ fn lex(src: &str) -> Vec<Token> {
                 _ => Tok::Lex((c as char).to_string()),
             }
         };
-        out.push(Token { tok, pos: i + 1 });
+        self.i = i;
+        Token { tok, pos: i + 1 }
     }
 }
 
@@ -396,27 +486,39 @@ enum Expr {
     Other,
 }
 
-struct Parser {
-    toks: Vec<Token>,
-    i: usize,
-    non_reserved: std::collections::HashSet<&'static str>,
+/// A parsed ListWorkers / CountWorkers query.
+#[derive(Debug)]
+pub struct Query(Expr);
+
+/// A parsed expression and the height of the subtree the Go parser would build for it.
+type Node = (Expr, usize);
+
+enum Fail {
+    Syntax(Token),
+    Nesting(Token),
 }
 
-type PR<T> = Result<T, Token>;
+type PR<T> = Result<T, Fail>;
 
-impl Parser {
+struct Parser<'a> {
+    lex: Lexer<'a>,
+    cur: Token,
+    non_reserved: HashSet<&'static str>,
+    nesting: usize,
+    /// The tree got deeper than the Go parser allows (an error once the whole query parsed).
+    too_deep: bool,
+}
+
+impl Parser<'_> {
     fn peek(&self) -> &Tok {
-        &self.toks[self.i].tok
+        &self.cur.tok
     }
     fn next(&mut self) -> Token {
-        let t = self.toks[self.i].clone();
-        if self.i + 1 < self.toks.len() {
-            self.i += 1;
-        }
-        t
+        let t = self.lex.next_token();
+        std::mem::replace(&mut self.cur, t)
     }
     fn fail<T>(&self) -> PR<T> {
-        Err(self.toks[self.i].clone())
+        Err(Fail::Syntax(self.cur.clone()))
     }
     fn is_kw(&self, k: &str) -> bool {
         matches!(self.peek(), Tok::Kw(x) if x == k)
@@ -441,8 +543,38 @@ impl Parser {
         }
     }
 
+    /// Consume a token that opens a nesting level (`(`, NOT, a unary operator).
+    fn nest(&mut self) -> PR<()> {
+        let t = self.next();
+        self.nesting += 1;
+        if self.nesting == MAX_NESTING {
+            return Err(Fail::Nesting(t));
+        }
+        Ok(())
+    }
+    fn open(&mut self) -> PR<()> {
+        if !self.is_op("(") {
+            return self.fail();
+        }
+        self.nest()
+    }
+    fn close(&mut self) -> PR<()> {
+        self.expect_op(")")?;
+        self.nesting -= 1;
+        Ok(())
+    }
+
+    /// A tree node of the given height; past the Go limit nothing more is built.
+    fn node(&mut self, e: Expr, h: usize) -> Node {
+        if self.too_deep || h >= MAX_WHERE_HEIGHT {
+            self.too_deep = true;
+            return (Expr::Other, MAX_WHERE_HEIGHT);
+        }
+        (e, h)
+    }
+
     fn query(&mut self) -> PR<(Expr, bool)> {
-        let e = self.expr()?;
+        let (e, _) = self.expr()?;
         if self.is_kw("group") {
             self.next();
             self.expect_kw("by")?;
@@ -485,36 +617,39 @@ impl Parser {
         Ok((e, limit))
     }
 
-    fn expr(&mut self) -> PR<Expr> {
+    fn expr(&mut self) -> PR<Node> {
         let mut l = self.and()?;
         while self.is_kw("or") || self.is_op("||") {
             self.next();
             let r = self.and()?;
-            l = Expr::Or(Box::new(l), Box::new(r));
+            let h = 1 + l.1.max(r.1);
+            l = self.node(Expr::Or(Box::new(l.0), Box::new(r.0)), h);
         }
         Ok(l)
     }
 
-    fn and(&mut self) -> PR<Expr> {
+    fn and(&mut self) -> PR<Node> {
         let mut l = self.not()?;
         while self.is_kw("and") || self.is_op("&&") {
             self.next();
             let r = self.not()?;
-            l = Expr::And(Box::new(l), Box::new(r));
+            let h = 1 + l.1.max(r.1);
+            l = self.node(Expr::And(Box::new(l.0), Box::new(r.0)), h);
         }
         Ok(l)
     }
 
-    fn not(&mut self) -> PR<Expr> {
-        if self.is_kw("not") || self.is_op("!") {
-            self.next();
-            self.not()?;
-            return Ok(Expr::Not);
+    fn not(&mut self) -> PR<Node> {
+        if self.is_kw("not") {
+            self.nest()?;
+            let (_, h) = self.not()?;
+            self.nesting -= 1;
+            return Ok(self.node(Expr::Not, 1 + h));
         }
         self.condition()
     }
 
-    fn condition(&mut self) -> PR<Expr> {
+    fn condition(&mut self) -> PR<Node> {
         let l = self.value()?;
         let negated = if self.is_kw("not") {
             self.next();
@@ -527,36 +662,39 @@ impl Parser {
             Tok::Op(op @ ("=" | "!=" | "<" | "<=" | ">" | ">=" | "<=>")) if !negated => {
                 self.next();
                 let r = self.value()?;
-                Ok(Expr::Cmp(Box::new(l), op.to_string(), Box::new(r)))
+                let h = 1 + l.1.max(r.1);
+                Ok(self.node(Expr::Cmp(Box::new(l.0), op.to_string(), Box::new(r.0)), h))
             }
             Tok::Kw(k) if k == "in" => {
                 self.next();
-                self.expect_op("(")?;
-                self.value_list()?;
-                self.expect_op(")")?;
-                Ok(Expr::Cmp(
-                    Box::new(l),
-                    if negated { "not in" } else { "in" }.into(),
-                    Box::new(Expr::Other),
-                ))
+                self.open()?;
+                let th = self.value_list()?;
+                self.close()?;
+                let op = if negated { "not in" } else { "in" };
+                // ValTuple and its expression list are two levels.
+                let h = 1 + l.1.max(2 + th);
+                Ok(self.node(Expr::Cmp(Box::new(l.0), op.into(), Box::new(Expr::Other)), h))
             }
             Tok::Kw(k) if k == "like" || k == "starts_with" || k == "regexp" || k == "rlike" => {
                 self.next();
                 let r = self.value()?;
+                let mut h = 1 + l.1.max(r.1);
                 if self.is_kw("escape") {
                     self.next();
-                    self.value()?;
+                    let (_, eh) = self.value()?;
+                    h = h.max(1 + eh);
                 }
                 let op = if k == "rlike" { "regexp".to_string() } else { k.clone() };
                 let op = if negated { format!("not {op}") } else { op };
-                Ok(Expr::Cmp(Box::new(l), op, Box::new(r)))
+                Ok(self.node(Expr::Cmp(Box::new(l.0), op, Box::new(r.0)), h))
             }
             Tok::Kw(k) if k == "between" => {
                 self.next();
                 let from = self.value()?;
                 self.expect_kw("and")?;
                 let to = self.value()?;
-                Ok(Expr::Range(Box::new(l), negated, Box::new(from), Box::new(to)))
+                let h = 1 + l.1.max(from.1).max(to.1);
+                Ok(self.node(Expr::Range(Box::new(l.0), negated, Box::new(from.0), Box::new(to.0)), h))
             }
             Tok::Kw(k) if k == "is" && !negated => {
                 self.next();
@@ -576,24 +714,26 @@ impl Parser {
                 } else {
                     format!("is {what}")
                 };
-                Ok(Expr::Is(Box::new(l), op))
+                let h = 1 + l.1;
+                Ok(self.node(Expr::Is(Box::new(l.0), op), h))
             }
             _ if negated => self.fail(),
             _ => Ok(l),
         }
     }
 
-    fn value_list(&mut self) -> PR<()> {
-        self.value()?;
+    /// A comma-separated list; returns the tallest element's height.
+    fn value_list(&mut self) -> PR<usize> {
+        let mut h = self.value()?.1;
         while self.is_op(",") {
             self.next();
-            self.value()?;
+            h = h.max(self.value()?.1);
         }
-        Ok(())
+        Ok(h)
     }
 
     /// An operand, with arithmetic around it.
-    fn value(&mut self) -> PR<Expr> {
+    fn value(&mut self) -> PR<Node> {
         let mut l = self.primary()?;
         while matches!(
             self.peek(),
@@ -602,57 +742,67 @@ impl Parser {
             || self.is_kw("mod")
         {
             self.next();
-            self.primary()?;
-            l = Expr::Other;
+            let (_, rh) = self.primary()?;
+            let h = 1 + l.1.max(rh);
+            l = self.node(Expr::Other, h);
         }
         Ok(l)
     }
 
-    fn primary(&mut self) -> PR<Expr> {
+    fn primary(&mut self) -> PR<Node> {
         let t = self.peek().clone();
         match t {
             Tok::Str(s) => {
                 self.next();
-                Ok(Expr::Val(Val::Str(s)))
+                Ok((Expr::Val(Val::Str(s)), 1))
             }
             Tok::Num(n) => {
                 self.next();
-                Ok(Expr::Val(Val::Num(n)))
+                Ok((Expr::Val(Val::Num(n)), 1))
             }
             Tok::Kw(k) if k == "null" || k == "true" || k == "false" => {
                 self.next();
-                Ok(Expr::Val(Val::Other))
+                Ok((Expr::Val(Val::Other), 1))
             }
-            Tok::Op("-" | "+" | "~" | "!") => {
-                self.next();
-                self.primary()?;
-                Ok(Expr::Other)
+            Tok::Op(op @ ("-" | "+" | "~" | "!")) => {
+                self.nest()?;
+                let literal = matches!(self.peek(), Tok::Num(_)) && (op == "-" || op == "+");
+                let (_, h) = self.primary()?;
+                self.nesting -= 1;
+                // A signed number stays a literal; anything else gets a unary node.
+                let h = if literal && h == 1 { 1 } else { 1 + h };
+                Ok(self.node(Expr::Other, h))
             }
             Tok::Op("(") => {
-                self.next();
+                self.open()?;
                 let e = self.expr()?;
                 if self.is_op(",") {
                     self.next();
-                    self.value_list()?;
-                    self.expect_op(")")?;
-                    return Ok(Expr::Other);
+                    let th = e.1.max(self.value_list()?);
+                    self.close()?;
+                    return Ok(self.node(Expr::Other, 2 + th));
                 }
-                self.expect_op(")")?;
-                Ok(e)
+                self.close()?;
+                // A parenthesised expression keeps a ParenExpr node.
+                let h = 1 + e.1;
+                Ok(self.node(e.0, h))
             }
             Tok::Id(name) => {
                 self.next();
                 if self.is_op("(") {
-                    self.next();
+                    self.open()?;
+                    let mut h = 2; // the function and its name
                     if !self.is_op(")") {
                         if self.is_op("*") {
                             self.next();
+                            h = 5;
                         } else {
-                            self.value_list()?;
+                            // select expressions, each an aliased expression
+                            h = h.max(3 + self.value_list()?);
                         }
                     }
-                    self.expect_op(")")?;
-                    return Ok(Expr::Other);
+                    self.close()?;
+                    return Ok(self.node(Expr::Other, h));
                 }
                 if self.is_op(".") {
                     self.next();
@@ -662,21 +812,45 @@ impl Parser {
                         _ => return self.fail(),
                     };
                     self.next();
-                    return Ok(Expr::Col(format!("{name}.{col}")));
+                    return Ok((Expr::Col(format!("{name}.{col}")), 3));
                 }
-                Ok(Expr::Col(name))
+                Ok((Expr::Col(name), 3))
             }
             Tok::Kw(k) if self.non_reserved.contains(k.as_str()) => {
                 self.next();
-                Ok(Expr::Col(k))
+                Ok((Expr::Col(k), 3))
             }
             _ => self.fail(),
         }
     }
 }
 
-/// Parse a ListWorkers / CountWorkers query (Go's newWorkerQueryEngine).
+/// Parse a ListWorkers / CountWorkers query (Go's newWorkerQueryEngine); None for an empty query.
+/// Needs no engine state, so callers parse before taking the engine lock.
+pub fn parse(query: &str) -> R<Option<Query>> {
+    if query.is_empty() {
+        return Ok(None);
+    }
+    parse_query(query).map(|e| Some(Query(e)))
+}
+
+/// Stack for the parser: its recursion is bounded by the nesting limit, but at 200 levels it needs
+/// more than a tokio worker thread's 2 MB in debug builds.
+const PARSER_STACK: usize = 64 << 20;
+
 fn parse_query(query: &str) -> R<Expr> {
+    std::thread::scope(|s| {
+        std::thread::Builder::new()
+            .name("worker-query-parser".into())
+            .stack_size(PARSER_STACK)
+            .spawn_scoped(s, || parse_on_this_thread(query))
+            .map_err(|e| Status::internal(format!("query parser: {e}")))?
+            .join()
+            .unwrap_or_else(|_| Err(Status::internal("query parser failed")))
+    })
+}
+
+fn parse_on_this_thread(query: &str) -> R<Expr> {
     let q = query.trim();
     let lower = q.to_ascii_lowercase();
     if lower.starts_with("where ") || lower.starts_with("select ") {
@@ -688,28 +862,40 @@ fn parse_query(query: &str) -> R<Expr> {
     } else {
         format!("{PREFIX}{q}")
     };
-    let toks = lex(&src);
-    let syntax = |t: Token| {
-        let near = t.near().map(|n| format!(" near '{n}'")).unwrap_or_default();
-        invalid(format!("malformed query: syntax error at position {}{near}", t.pos))
-    };
-    let mut p = Parser {
-        toks,
+    let mut lex = Lexer {
+        src: &src,
         i: 0,
+        kw: KEYWORDS.split_whitespace().collect(),
+    };
+    let cur = lex.next_token();
+    let mut p = Parser {
+        lex,
+        cur,
         non_reserved: NON_RESERVED.split_whitespace().collect(),
+        nesting: 0,
+        too_deep: false,
+    };
+    let malformed = |f: Fail| {
+        let (what, t) = match f {
+            Fail::Syntax(t) => ("syntax error", t),
+            Fail::Nesting(t) => ("max nesting level reached", t),
+        };
+        let near = t.near().map(|n| format!(" near '{n}'")).unwrap_or_default();
+        invalid(format!("malformed query: {what} at position {}{near}", t.pos))
     };
     // The prefix itself: `select * from table1 where`.
-    p.expect_kw("select").map_err(syntax)?;
-    p.expect_op("*").map_err(syntax)?;
-    p.expect_kw("from").map_err(syntax)?;
-    match p.peek() {
-        Tok::Id(_) => {
-            p.next();
-        }
-        _ => return Err(syntax(p.toks[p.i].clone())),
+    p.expect_kw("select").map_err(malformed)?;
+    p.expect_op("*").map_err(malformed)?;
+    p.expect_kw("from").map_err(malformed)?;
+    if !matches!(p.peek(), Tok::Id(_)) {
+        return Err(malformed(Fail::Syntax(p.cur.clone())));
     }
-    p.expect_kw("where").map_err(syntax)?;
-    let (e, limit) = p.query().map_err(syntax)?;
+    p.next();
+    p.expect_kw("where").map_err(malformed)?;
+    let (e, limit) = p.query().map_err(malformed)?;
+    if p.too_deep {
+        return Err(invalid("malformed query: max ast depth reached"));
+    }
     if limit {
         return Err(invalid("operation is not supported: 'limit' clause"));
     }
@@ -861,17 +1047,25 @@ fn col_name(e: &Expr) -> Option<&str> {
 /// Evaluate a parsed query against a heartbeat; Err means the condition couldn't be evaluated.
 fn eval(e: &Expr, hb: &worker_pb::WorkerHeartbeat) -> Result<bool, ()> {
     match e {
-        Expr::And(l, r) => {
-            if !eval(l, hb)? {
-                return Ok(false);
+        // Chains like `a AND b AND c` are left-deep: walk their spine instead of recursing.
+        Expr::And(..) | Expr::Or(..) => {
+            let is_and = matches!(e, Expr::And(..));
+            let mut rights = vec![];
+            let mut cur = e;
+            while let (Expr::And(l, r), true) | (Expr::Or(l, r), false) = (cur, is_and) {
+                rights.push(r.as_ref());
+                cur = l;
             }
-            eval(r, hb)
-        }
-        Expr::Or(l, r) => {
-            if eval(l, hb)? {
-                return Ok(true);
+            // AND stops at the first false, OR at the first true; errors stop both.
+            if eval(cur, hb)? != is_and {
+                return Ok(!is_and);
             }
-            eval(r, hb)
+            for r in rights.into_iter().rev() {
+                if eval(r, hb)? != is_and {
+                    return Ok(!is_and);
+                }
+            }
+            Ok(is_and)
         }
         Expr::Cmp(l, op, r) => {
             let col = col_name(l).ok_or(())?;
@@ -993,6 +1187,113 @@ mod tests {
             "operation is not supported: 'limit' clause"
         );
         assert_eq!(parse_query("select x").unwrap_err().code(), tonic::Code::Unknown);
+    }
+
+    #[test]
+    fn limits_match_go() {
+        // Each expected message comes from Go's sqlparser on the same input.
+        let paren = |n: usize| format!("{}a=1{}", "(".repeat(n), ")".repeat(n));
+        assert!(parse_query(&paren(199)).is_ok());
+        assert_eq!(
+            err(&paren(200)),
+            "malformed query: max nesting level reached at position 228"
+        );
+        assert!(parse_query(&format!("{}a=1", "not ".repeat(199))).is_ok());
+        assert_eq!(
+            err(&format!("{}a=1", "not ".repeat(200))),
+            "malformed query: max nesting level reached at position 827 near 'not'"
+        );
+        assert_eq!(
+            err(&format!("{}1 = a", "-".repeat(199))),
+            "malformed query: syntax error at position 232"
+        );
+        let chain = |p: &str, n: usize, op: &str| vec![p; n].join(op);
+        for (p, ok) in [
+            ("a=1", 995),
+            ("a", 996),
+            ("1=1", 997),
+            ("1", 998),
+            ("a is null", 995),
+            ("a between 1 and 2", 995),
+            ("(a=1)", 994),
+            ("t.a", 996),
+            ("not a", 995),
+            ("a in (1,2)", 995),
+            ("f(a)", 993),
+            ("f()", 997),
+            ("a+1", 995),
+            ("-a", 995),
+            ("-1", 998),
+            ("!a", 995),
+            ("(1,2)", 996),
+        ] {
+            assert!(parse_query(&chain(p, ok, " and ")).is_ok(), "{p} x {ok}");
+            assert_eq!(
+                err(&chain(p, ok + 1, " and ")),
+                "malformed query: max ast depth reached",
+                "{p}"
+            );
+        }
+        assert_eq!(
+            err(&chain("a=1", 996, " or ")),
+            "malformed query: max ast depth reached"
+        );
+        // Long chains are refused without building (or dropping) a deep tree.
+        assert_eq!(
+            err(&chain("a=1", 300_000, " AND ")),
+            "malformed query: max ast depth reached"
+        );
+        // A syntax error later in the query wins over the depth.
+        assert!(err(&format!("{} and (", chain("a=1", 2000, " and "))).contains("syntax error"));
+    }
+
+    #[test]
+    fn deep_queries_fit_a_worker_stack() {
+        let q = format!(
+            "{} and {}",
+            vec!["a=1"; 995].join(" or "),
+            "(".repeat(199) + "TaskQueue = 'tqa'" + &")".repeat(199)
+        );
+        let h = std::thread::Builder::new()
+            .stack_size(2 << 20) // tokio's worker thread stack
+            .spawn(move || {
+                let e = parse_query(&q).map(|e| (eval(&e, &hb()), e));
+                drop(e);
+                let deep = format!("{}TaskQueue = 'tqa'", "not ".repeat(199));
+                parse_query(&deep).is_ok()
+            })
+            .unwrap();
+        assert!(h.join().unwrap());
+    }
+
+    #[test]
+    fn registry_evicts_and_caps() {
+        let mut r = Registry {
+            max_entries: Some(3),
+            ..Default::default()
+        };
+        let hb = |k: &str| worker_pb::WorkerHeartbeat {
+            worker_instance_key: k.into(),
+            ..Default::default()
+        };
+        r.record("ns", vec![hb("a"), hb("b"), hb("c"), hb("d")]);
+        // Over capacity, but everything is younger than the minimum evict age.
+        r.evict(now_ms());
+        assert_eq!(r.total, 4);
+        for e in r.ns.get_mut("ns").unwrap().values_mut() {
+            e.last_seen_ms -= 2 * MIN_EVICT_AGE_MS;
+        }
+        r.ns.get_mut("ns").unwrap().get_mut("a").unwrap().last_seen_ms -= 1000;
+        r.evict(now_ms());
+        assert_eq!(r.total, 3);
+        assert!(!r.ns["ns"].contains_key("a"), "the oldest goes first");
+        // Past the TTL, a heartbeat call evicts once the eviction interval is up.
+        for e in r.ns.get_mut("ns").unwrap().values_mut() {
+            e.last_seen_ms -= ENTRY_TTL_MS;
+        }
+        r.last_evict_ms -= EVICTION_INTERVAL_MS;
+        r.record("other", vec![hb("x")]);
+        assert_eq!((r.total, r.ns["ns"].len()), (1, 0));
     }
 
     #[test]

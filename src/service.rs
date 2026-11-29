@@ -37,6 +37,25 @@ fn grpc_timeout<T>(r: &Request<T>) -> Option<StdDuration> {
     })
 }
 
+/// The Go frontend's checks before a poll: the namespace (its interceptor runs first), then the
+/// long-poll deadline (common.ValidateLongPollContextTimeout) and the identity length.
+fn check_long_poll(engine: &Engine, ns: &str, deadline: Option<StdDuration>, identity: &str) -> R<()> {
+    engine.lock().check_matching_ns(ns)?;
+    match deadline {
+        None => return Err(invalid("Context timeout is not set.")),
+        // Go compares the time left when the handler runs; a client asking for exactly 2 s has
+        // less than that left by then.
+        Some(d) if d <= StdDuration::from_secs(2) => {
+            return Err(Status::failed_precondition("Context timeout is too short."));
+        }
+        _ => {}
+    }
+    if identity.len() > crate::engine::matching::MAX_ID_LENGTH {
+        return Err(invalid("Identity length exceeds limit."));
+    }
+    Ok(())
+}
+
 fn exec_of(e: &Option<common::WorkflowExecution>) -> (String, String) {
     e.as_ref()
         .map(|x| (x.workflow_id.clone(), x.run_id.clone()))
@@ -1034,13 +1053,9 @@ impl WorkflowService for Svc {
         req: Request<wsv1::PollWorkflowTaskQueueRequest>,
     ) -> Res<wsv1::PollWorkflowTaskQueueResponse> {
         let timeout = poll_timeout_ms(grpc_timeout(&req), LONG_POLL_MS);
-        let too_short = grpc_timeout(&req).is_some_and(|d| d <= StdDuration::from_secs(2));
+        let deadline = grpc_timeout(&req);
         let r = req.into_inner();
-        self.check_ns(&r.namespace, ALLOW_DEFAULT)?;
-        if too_short {
-            // The Go frontend's minimum long-poll timeout (common.MinLongPollTimeout).
-            return Err(Status::failed_precondition("Context timeout is too short."));
-        }
+        check_long_poll(&self.engine, &r.namespace, deadline, &r.identity)?;
         let name = r.task_queue.as_ref().map(|t| t.name.clone()).unwrap_or_default();
         if name.is_empty() {
             return Err(invalid("TaskQueue is not set on request."));
@@ -1188,13 +1203,9 @@ impl WorkflowService for Svc {
         req: Request<wsv1::PollActivityTaskQueueRequest>,
     ) -> Res<wsv1::PollActivityTaskQueueResponse> {
         let timeout = poll_timeout_ms(grpc_timeout(&req), LONG_POLL_MS);
-        let too_short = grpc_timeout(&req).is_some_and(|d| d <= StdDuration::from_secs(2));
+        let deadline = grpc_timeout(&req);
         let r = req.into_inner();
-        self.check_ns(&r.namespace, ALLOW_DEFAULT)?;
-        if too_short {
-            // The Go frontend's minimum long-poll timeout (common.MinLongPollTimeout).
-            return Err(Status::failed_precondition("Context timeout is too short."));
-        }
+        check_long_poll(&self.engine, &r.namespace, deadline, &r.identity)?;
         let name = r.task_queue.as_ref().map(|t| t.name.clone()).unwrap_or_default();
         if name.is_empty() {
             return Err(invalid("TaskQueue is not set on request."));
@@ -1405,9 +1416,11 @@ impl WorkflowService for Svc {
     async fn list_workers(&self, r: Request<wsv1::ListWorkersRequest>) -> Res<wsv1::ListWorkersResponse> {
         use crate::proto::temporal::api::worker::v1 as worker_pb;
         let r = r.into_inner();
+        self.engine.lock().check_matching_ns(&r.namespace)?;
+        // Parsing needs no engine state: keep it out of the lock.
+        let q = crate::engine::workers::parse(&r.query)?;
         let mut g = self.engine.lock();
-        g.check_matching_ns(&r.namespace)?;
-        let (hbs, next_page_token) = g.tq.workers.list(&r.namespace, &r)?;
+        let (hbs, next_page_token) = g.tq.workers.list(&r.namespace, &r, q.as_ref())?;
         #[allow(deprecated)]
         Ok(Response::new(wsv1::ListWorkersResponse {
             workers: hbs.iter().map(crate::engine::workers::list_info).collect(),
@@ -1423,9 +1436,14 @@ impl WorkflowService for Svc {
 
     async fn count_workers(&self, r: Request<wsv1::CountWorkersRequest>) -> Res<wsv1::CountWorkersResponse> {
         let r = r.into_inner();
-        let mut g = self.engine.lock();
-        g.check_matching_ns(&r.namespace)?;
-        let count = g.tq.workers.count(&r.namespace, &r.query, r.include_system_workers)?;
+        self.engine.lock().check_matching_ns(&r.namespace)?;
+        let q = crate::engine::workers::parse(&r.query)?;
+        let count = self
+            .engine
+            .lock()
+            .tq
+            .workers
+            .count(&r.namespace, q.as_ref(), r.include_system_workers);
         Ok(Response::new(wsv1::CountWorkersResponse { count }))
     }
 
