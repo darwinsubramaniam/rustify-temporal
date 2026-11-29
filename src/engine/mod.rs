@@ -16,6 +16,7 @@ pub mod schedule;
 mod schedule_spec;
 mod timers;
 pub mod update;
+pub mod versioning_legacy;
 pub mod visibility;
 pub mod vquery;
 mod wft;

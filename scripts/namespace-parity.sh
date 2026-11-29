@@ -6,6 +6,8 @@
 #   scripts/namespace-parity.sh e2e/wft_parity.py   any other parity script
 #   TEMPORAL_SRC=/path/to/temporal picks the Go source.
 #   PORT_PREFIX=2 moves every port from 1xxxx to 2xxxx, so several runs can share a machine.
+#   GO_DYNAMIC_CONFIG=FILE overrides Go dynamic config keys (see scripts/go-server.sh). By default a
+#   script's e2e/<name>.dynamicconfig.yaml is used if there is one; other scripts get no overrides.
 set -euo pipefail
 export PORT_PREFIX="${PORT_PREFIX:-1}"
 GO_PORT="${PORT_PREFIX}7233" RS_PORT="${PORT_PREFIX}7333"
@@ -14,6 +16,14 @@ export PATH="${CARGO_HOME:-$HOME/.cargo}/bin:$PATH"
 cd "$(dirname "$0")/.."
 ROOT="$PWD"
 OUT="$(mktemp -d /tmp/rustify-nsparity.XXXXXX)"
+
+if [ -z "${GO_DYNAMIC_CONFIG:-}" ] && [ -f "${SCRIPT%.py}.dynamicconfig.yaml" ]; then
+  export GO_DYNAMIC_CONFIG="${SCRIPT%.py}.dynamicconfig.yaml"
+fi
+if [ -n "${GO_DYNAMIC_CONFIG:-}" ]; then
+  GO_DYNAMIC_CONFIG="$(cd "$(dirname "$GO_DYNAMIC_CONFIG")" && pwd)/$(basename "$GO_DYNAMIC_CONFIG")"
+  export GO_DYNAMIC_CONFIG
+fi
 
 cargo build -q
 "$ROOT/scripts/go-server.sh" "$OUT" "${TEMPORAL_SRC:-}"

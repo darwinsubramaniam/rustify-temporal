@@ -1612,4 +1612,91 @@ impl WorkflowService for Svc {
         self.check_ns_if_set(&r.namespace)?;
         Ok(Response::new(batch::list(self, r).await?))
     }
+
+    // ---------------- deprecated worker versioning (off, as on the Go server by default) ----------------
+
+    async fn get_worker_build_id_compatibility(
+        &self,
+        r: Request<wsv1::GetWorkerBuildIdCompatibilityRequest>,
+    ) -> Res<wsv1::GetWorkerBuildIdCompatibilityResponse> {
+        use crate::engine::versioning_legacy::{Legacy, refuse};
+        Err(refuse(
+            &self.engine,
+            &r.get_ref().namespace,
+            Legacy::BuildIdCompatibility,
+        ))
+    }
+
+    async fn update_worker_build_id_compatibility(
+        &self,
+        r: Request<wsv1::UpdateWorkerBuildIdCompatibilityRequest>,
+    ) -> Res<wsv1::UpdateWorkerBuildIdCompatibilityResponse> {
+        use crate::engine::versioning_legacy::{Legacy, refuse};
+        Err(refuse(
+            &self.engine,
+            &r.get_ref().namespace,
+            Legacy::BuildIdCompatibility,
+        ))
+    }
+
+    async fn get_worker_versioning_rules(
+        &self,
+        r: Request<wsv1::GetWorkerVersioningRulesRequest>,
+    ) -> Res<wsv1::GetWorkerVersioningRulesResponse> {
+        use crate::engine::versioning_legacy::{Legacy, refuse};
+        Err(refuse(&self.engine, &r.get_ref().namespace, Legacy::Rules))
+    }
+
+    async fn update_worker_versioning_rules(
+        &self,
+        r: Request<wsv1::UpdateWorkerVersioningRulesRequest>,
+    ) -> Res<wsv1::UpdateWorkerVersioningRulesResponse> {
+        use crate::engine::versioning_legacy::{Legacy, refuse};
+        Err(refuse(&self.engine, &r.get_ref().namespace, Legacy::Rules))
+    }
+
+    async fn get_worker_task_reachability(
+        &self,
+        r: Request<wsv1::GetWorkerTaskReachabilityRequest>,
+    ) -> Res<wsv1::GetWorkerTaskReachabilityResponse> {
+        use crate::engine::versioning_legacy::{Legacy, refuse};
+        Err(refuse(&self.engine, &r.get_ref().namespace, Legacy::Rules))
+    }
+
+    async fn describe_deployment(
+        &self,
+        r: Request<wsv1::DescribeDeploymentRequest>,
+    ) -> Res<wsv1::DescribeDeploymentResponse> {
+        use crate::engine::versioning_legacy::{Legacy, refuse};
+        Err(refuse(&self.engine, &r.get_ref().namespace, Legacy::Deployments))
+    }
+
+    async fn list_deployments(&self, r: Request<wsv1::ListDeploymentsRequest>) -> Res<wsv1::ListDeploymentsResponse> {
+        use crate::engine::versioning_legacy::{Legacy, refuse};
+        Err(refuse(&self.engine, &r.get_ref().namespace, Legacy::Deployments))
+    }
+
+    async fn get_current_deployment(
+        &self,
+        r: Request<wsv1::GetCurrentDeploymentRequest>,
+    ) -> Res<wsv1::GetCurrentDeploymentResponse> {
+        use crate::engine::versioning_legacy::{Legacy, refuse};
+        Err(refuse(&self.engine, &r.get_ref().namespace, Legacy::Deployments))
+    }
+
+    async fn set_current_deployment(
+        &self,
+        r: Request<wsv1::SetCurrentDeploymentRequest>,
+    ) -> Res<wsv1::SetCurrentDeploymentResponse> {
+        use crate::engine::versioning_legacy::{Legacy, refuse};
+        Err(refuse(&self.engine, &r.get_ref().namespace, Legacy::Deployments))
+    }
+
+    async fn get_deployment_reachability(
+        &self,
+        r: Request<wsv1::GetDeploymentReachabilityRequest>,
+    ) -> Res<wsv1::GetDeploymentReachabilityResponse> {
+        use crate::engine::versioning_legacy::{Legacy, refuse};
+        Err(refuse(&self.engine, &r.get_ref().namespace, Legacy::Deployments))
+    }
 }

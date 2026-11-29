@@ -26,15 +26,12 @@ pub const ALLOW_DEFAULT: &[NsState] = &[NsState::Registered, NsState::Deprecated
 pub const ALLOW_START: &[NsState] = &[NsState::Registered];
 
 fn invalid_state(ns: &str, state: i32, allowed: &[NsState]) -> Status {
+    // Go prints the api-go names (Registered, SoftDeleted), which are the Rust variant names.
     let st = NsState::try_from(state).unwrap_or(NsState::Unspecified);
-    let names: Vec<&str> = allowed.iter().map(|s| s.as_str_name()).collect();
+    let names: Vec<String> = allowed.iter().map(|s| format!("{s:?}")).collect();
     status_with_detail(
         tonic::Code::FailedPrecondition,
-        &format!(
-            "Namespace has invalid state: {}. Must be {}.",
-            st.as_str_name(),
-            names.join(" or ")
-        ),
+        &format!("Namespace has invalid state: {st:?}. Must be {}.", names.join(" or ")),
         "temporal.api.errordetails.v1.NamespaceInvalidStateFailure",
         &errordetails::NamespaceInvalidStateFailure {
             namespace: ns.to_string(),

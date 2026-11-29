@@ -13,7 +13,7 @@ response shape, including the ones that answer *unimplemented*.
 
 | API | Operations | ✅ Yes | 🟡 Partial | ❌ No |
 |---|---|---|---|---|
-| WorkflowService (what SDKs and the CLI use) | 123 | 41 | 27 | 55 |
+| WorkflowService (what SDKs and the CLI use) | 123 | 41 | 37 | 45 |
 | OperatorService (search attributes, clusters, Nexus endpoints) | 15 | 0 | 0 | 15 |
 | AdminService (internal: tdbg, replication, DLQ tools) | 50 | 0 | 0 | 50 |
 
@@ -28,6 +28,11 @@ shutdown) and visibility (`e2e/visibility_parity.py`, 408 steps: queries, errors
 attributes, paging, the older list APIs) and batch operations (`e2e/batch_parity.py`, 153 steps:
 every operation type, validation, limits, stop, progress, listing), all identical. Deprecated
 namespaces refuse new workflows, deleted ones refuse everything but describe and list.
+
+The 10 deprecated worker-versioning operations (build-id compatibility, versioning rules, the
+pre-release Deployment API) answer as the Go server does with those features at their production
+defaults, off (`e2e/versioning_legacy_parity.py`, 99 steps, run with the Go server's dynamic config
+overridden by `e2e/versioning_legacy_parity.dynamicconfig.yaml`).
 
 Everything a worker needs to run workflows (start, workflow and activity tasks, timers, signals,
 queries, updates, children, continue-as-new, retries, cancel, terminate, history) is in the ✅ and 🟡 rows.
@@ -140,32 +145,32 @@ queries, updates, children, continue-as-new, retries, cancel, terminate, history
 | `StartNexusOperationExecution` | ❌ No |  |
 | `TerminateNexusOperationExecution` | ❌ No |  |
 
-### Worker versioning and deployments (0/23)
+### Worker versioning and deployments (10/23)
 
 | Operation | rustify | Notes |
 |---|---|---|
+| `DescribeDeployment` | 🟡 Partial | Answers as the Go server does with the pre-release Deployment API at its default, off (system.enableDeployments): the namespace checks, then unimplemented, "use Worker Deployments instead" (99-step check). |
+| `GetCurrentDeployment` | 🟡 Partial | Answers as the Go server does with the pre-release Deployment API at its default, off (system.enableDeployments): the namespace checks, then unimplemented, "use Worker Deployments instead" (99-step check). |
+| `GetDeploymentReachability` | 🟡 Partial | Answers as the Go server does with the pre-release Deployment API at its default, off (system.enableDeployments): the namespace checks, then unimplemented, "use Worker Deployments instead" (99-step check). |
+| `GetWorkerBuildIdCompatibility` | 🟡 Partial | Answers as the Go server does with build-id compatibility (worker versioning v0.1) at its default, off (frontend.workerVersioningDataAPIs): the namespace checks, then permission denied (99-step check). Version sets are not ported. |
+| `GetWorkerTaskReachability` | 🟡 Partial | Answers as the Go server does with worker versioning v0.1/v0.2 at its default, off (frontend.workerVersioningDataAPIs): the namespace checks, then permission denied before any request validation (99-step check). Build-id reachability is not ported. |
+| `GetWorkerVersioningRules` | 🟡 Partial | Answers as the Go server does with versioning rules (worker versioning v0.2) at its default, off (frontend.workerVersioningRuleAPIs): the namespace checks, then permission denied (99-step check). Versioning rules are not ported. |
+| `ListDeployments` | 🟡 Partial | Answers as the Go server does with the pre-release Deployment API at its default, off (system.enableDeployments): the namespace checks, then unimplemented, "use Worker Deployments instead" (99-step check). |
+| `SetCurrentDeployment` | 🟡 Partial | Answers as the Go server does with the pre-release Deployment API at its default, off (system.enableDeployments): the namespace checks, then unimplemented, "use Worker Deployments instead" (99-step check). |
+| `UpdateWorkerBuildIdCompatibility` | 🟡 Partial | Answers as the Go server does with build-id compatibility (worker versioning v0.1) at its default, off (frontend.workerVersioningDataAPIs): the namespace checks, then permission denied (99-step check). Version sets are not ported. |
+| `UpdateWorkerVersioningRules` | 🟡 Partial | Answers as the Go server does with versioning rules (worker versioning v0.2) at its default, off (frontend.workerVersioningRuleAPIs): the namespace checks, then permission denied (99-step check). Versioning rules are not ported. |
 | `CreateWorkerDeployment` | ❌ No |  |
 | `CreateWorkerDeploymentVersion` | ❌ No |  |
 | `DeleteWorkerDeployment` | ❌ No |  |
 | `DeleteWorkerDeploymentVersion` | ❌ No |  |
-| `DescribeDeployment` | ❌ No |  |
 | `DescribeWorkerDeployment` | ❌ No |  |
 | `DescribeWorkerDeploymentVersion` | ❌ No |  |
-| `GetCurrentDeployment` | ❌ No |  |
-| `GetDeploymentReachability` | ❌ No |  |
-| `GetWorkerBuildIdCompatibility` | ❌ No |  |
-| `GetWorkerTaskReachability` | ❌ No |  |
-| `GetWorkerVersioningRules` | ❌ No |  |
-| `ListDeployments` | ❌ No |  |
 | `ListWorkerDeployments` | ❌ No |  |
-| `SetCurrentDeployment` | ❌ No |  |
 | `SetWorkerDeploymentCurrentVersion` | ❌ No |  |
 | `SetWorkerDeploymentManager` | ❌ No |  |
 | `SetWorkerDeploymentRampingVersion` | ❌ No |  |
-| `UpdateWorkerBuildIdCompatibility` | ❌ No |  |
 | `UpdateWorkerDeploymentVersionComputeConfig` | ❌ No |  |
 | `UpdateWorkerDeploymentVersionMetadata` | ❌ No |  |
-| `UpdateWorkerVersioningRules` | ❌ No |  |
 | `ValidateWorkerDeploymentVersionComputeConfig` | ❌ No |  |
 
 ### Workers and task queues (11/11)

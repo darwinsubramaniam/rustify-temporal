@@ -1,0 +1,9 @@
+# Go dynamic config for e2e/versioning_legacy_parity.py (picked up by scripts/namespace-parity.sh):
+# the deprecated worker-versioning features at their production defaults (off), where
+# config/dynamicconfig/development-sql.yaml turns them on.
+frontend.workerVersioningDataAPIs:
+  - value: false
+frontend.workerVersioningRuleAPIs:
+  - value: false
+system.enableDeployments:
+  - value: false
