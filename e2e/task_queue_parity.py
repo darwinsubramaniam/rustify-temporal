@@ -82,11 +82,17 @@ def canon(v, key: str = ""):
     return v
 
 
+def norm_msg(m: str) -> str:
+    """Go's protobuf errors put a space or a non-breaking space after "proto:", and one or two
+    spaces between fields in its text output, depending on the build: compare them alike."""
+    return re.sub(r" {2,}", " ", m.replace("proto:\u00a0", "proto: "))
+
+
 async def call(coro, shape=None):
     try:
         r = await coro
     except RPCError as e:
-        msg = re.sub(r"retry \([0-9a-f]+\)", "retry (<hash>)", e.message)
+        msg = re.sub(r"retry \([0-9a-f]+\)", "retry (<hash>)", norm_msg(e.message))
         return {"code": e.status.name, "message": msg}
     d = MessageToDict(r)
     return canon(shape(d) if shape else d)
@@ -240,7 +246,7 @@ async def s_pollers(c):
         try:
             return MessageToDict(await f(req, timeout=timedelta(seconds=t)))
         except RPCError as e:
-            return {"code": e.status.name, "message": e.message}
+            return {"code": e.status.name, "message": norm_msg(e.message)}
 
     W, A = PollWorkflowTaskQueueRequest, PollActivityTaskQueueRequest
     pw, pa = ws.poll_workflow_task_queue, ws.poll_activity_task_queue
