@@ -4,6 +4,7 @@
 
 pub mod activity;
 pub mod batch;
+pub mod deployments;
 pub mod events;
 pub mod listing;
 pub mod matching;
@@ -260,6 +261,8 @@ pub struct Inner {
     pub tq: matching::TqState,
     /// Custom search attribute aliases per namespace (see [`listing`]).
     pub alias_cache: std::cell::RefCell<HashMap<String, listing::CachedAliases>>,
+    /// Worker deployments, their versions and what each task queue knows of them.
+    pub deployments: deployments::State,
 }
 
 pub struct Engine {
@@ -290,6 +293,7 @@ impl Engine {
             schedule_notify: Arc::new(Notify::new()),
             tq: Default::default(),
             alias_cache: Default::default(),
+            deployments: Default::default(),
         };
         inner.recover()?;
         inner.load_task_queue_configs()?;
@@ -365,6 +369,7 @@ impl Inner {
             tracing::info!("recovered {n} open workflow runs");
         }
         self.load_schedules()?;
+        self.load_deployments()?;
         let _ = self.commit();
         self.backfill_visibility()?;
         Ok(())

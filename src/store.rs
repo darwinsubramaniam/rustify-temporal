@@ -16,6 +16,8 @@ pub use visibility::{
 };
 #[path = "store_batch.rs"]
 mod batch_progress;
+#[path = "store_deployments.rs"]
+mod deployments;
 
 pub struct Store {
     conn: Connection,
@@ -106,6 +108,7 @@ impl Store {
         )?;
         visibility::create(&conn)?;
         batch_progress::create(&conn)?;
+        deployments::create(&conn)?;
         Ok(Store {
             conn,
             pending_schedules: Default::default(),

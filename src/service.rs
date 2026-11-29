@@ -7,6 +7,7 @@ use tonic::{Request, Response, Status};
 
 use crate::engine::activity::ActEnd;
 use crate::engine::batch;
+use crate::engine::deployments::{self as wd, api as wd_api};
 use crate::engine::listing;
 use crate::engine::matching::PollerMeta;
 use crate::engine::namespace::{ALLOW_DEFAULT, ALLOW_START};
@@ -1133,6 +1134,7 @@ impl WorkflowService for Svc {
         let deadline = grpc_timeout(&req);
         let r = req.into_inner();
         check_long_poll(&self.engine, &r.namespace, deadline, &r.identity)?;
+        wd::validate_poll(&r.task_queue, &r.deployment_options)?;
         let name = r.task_queue.as_ref().map(|t| t.name.clone()).unwrap_or_default();
         if name.is_empty() {
             return Err(invalid("TaskQueue is not set on request."));
@@ -1152,6 +1154,18 @@ impl WorkflowService for Svc {
         if self.engine.lock().tq.worker_shut_down(&key) {
             return Ok(Response::new(Default::default()));
         }
+        let (caps, opts) = (&r.worker_version_capabilities, &r.deployment_options);
+        wd::register_poll(
+            &self.engine,
+            &r.namespace,
+            &r.task_queue,
+            QKind::Workflow,
+            caps,
+            opts,
+            &r.identity,
+            timeout,
+        )
+        .await?;
         let got = self
             .engine
             .long_poll(
@@ -1287,6 +1301,7 @@ impl WorkflowService for Svc {
         if name.is_empty() {
             return Err(invalid("TaskQueue is not set on request."));
         }
+        wd::validate_poll(&r.task_queue, &r.deployment_options)?;
         self.engine.lock().ns_id(&r.namespace)?;
         let meta = PollerMeta {
             rate_per_second: r.task_queue_metadata.as_ref().and_then(|m| m.max_tasks_per_second),
@@ -1297,6 +1312,18 @@ impl WorkflowService for Svc {
         if self.engine.lock().tq.worker_shut_down(&key) {
             return Ok(Response::new(Default::default()));
         }
+        let (caps, opts) = (&r.worker_version_capabilities, &r.deployment_options);
+        wd::register_poll(
+            &self.engine,
+            &r.namespace,
+            &r.task_queue,
+            QKind::Activity,
+            caps,
+            opts,
+            &r.identity,
+            timeout,
+        )
+        .await?;
         let got = self
             .engine
             .long_poll(
@@ -1611,5 +1638,123 @@ impl WorkflowService for Svc {
         let r = r.into_inner();
         self.check_ns_if_set(&r.namespace)?;
         Ok(Response::new(batch::list(self, r).await?))
+    }
+    // ---------------- worker deployments ----------------
+
+    async fn create_worker_deployment(
+        &self,
+        r: Request<wsv1::CreateWorkerDeploymentRequest>,
+    ) -> Res<wsv1::CreateWorkerDeploymentResponse> {
+        let r = r.into_inner();
+        self.check_ns_if_set(&r.namespace)?;
+        Ok(Response::new(wd_api::create_deployment(&self.engine, r)?))
+    }
+
+    async fn create_worker_deployment_version(
+        &self,
+        r: Request<wsv1::CreateWorkerDeploymentVersionRequest>,
+    ) -> Res<wsv1::CreateWorkerDeploymentVersionResponse> {
+        let r = r.into_inner();
+        self.check_ns_if_set(&r.namespace)?;
+        Ok(Response::new(wd_api::create_version(&self.engine, r)?))
+    }
+
+    async fn delete_worker_deployment(
+        &self,
+        r: Request<wsv1::DeleteWorkerDeploymentRequest>,
+    ) -> Res<wsv1::DeleteWorkerDeploymentResponse> {
+        let r = r.into_inner();
+        self.check_ns_if_set(&r.namespace)?;
+        Ok(Response::new(wd_api::delete_deployment(&self.engine, r)?))
+    }
+
+    async fn delete_worker_deployment_version(
+        &self,
+        r: Request<wsv1::DeleteWorkerDeploymentVersionRequest>,
+    ) -> Res<wsv1::DeleteWorkerDeploymentVersionResponse> {
+        let r = r.into_inner();
+        self.check_ns_if_set(&r.namespace)?;
+        Ok(Response::new(wd_api::delete_version(&self.engine, r)?))
+    }
+
+    async fn describe_worker_deployment(
+        &self,
+        r: Request<wsv1::DescribeWorkerDeploymentRequest>,
+    ) -> Res<wsv1::DescribeWorkerDeploymentResponse> {
+        let r = r.into_inner();
+        self.check_ns_if_set(&r.namespace)?;
+        Ok(Response::new(wd_api::describe_deployment(&self.engine, r)?))
+    }
+
+    async fn describe_worker_deployment_version(
+        &self,
+        r: Request<wsv1::DescribeWorkerDeploymentVersionRequest>,
+    ) -> Res<wsv1::DescribeWorkerDeploymentVersionResponse> {
+        let r = r.into_inner();
+        self.check_ns_if_set(&r.namespace)?;
+        Ok(Response::new(wd_api::describe_version(&self.engine, r)?))
+    }
+
+    async fn list_worker_deployments(
+        &self,
+        r: Request<wsv1::ListWorkerDeploymentsRequest>,
+    ) -> Res<wsv1::ListWorkerDeploymentsResponse> {
+        let r = r.into_inner();
+        self.check_ns_if_set(&r.namespace)?;
+        Ok(Response::new(wd_api::list_deployments(&self.engine, r)?))
+    }
+
+    async fn set_worker_deployment_current_version(
+        &self,
+        r: Request<wsv1::SetWorkerDeploymentCurrentVersionRequest>,
+    ) -> Res<wsv1::SetWorkerDeploymentCurrentVersionResponse> {
+        let r = r.into_inner();
+        self.check_ns_if_set(&r.namespace)?;
+        Ok(Response::new(wd_api::set_current(&self.engine, r)?))
+    }
+
+    async fn set_worker_deployment_ramping_version(
+        &self,
+        r: Request<wsv1::SetWorkerDeploymentRampingVersionRequest>,
+    ) -> Res<wsv1::SetWorkerDeploymentRampingVersionResponse> {
+        let r = r.into_inner();
+        self.check_ns_if_set(&r.namespace)?;
+        Ok(Response::new(wd_api::set_ramping(&self.engine, r)?))
+    }
+
+    async fn set_worker_deployment_manager(
+        &self,
+        r: Request<wsv1::SetWorkerDeploymentManagerRequest>,
+    ) -> Res<wsv1::SetWorkerDeploymentManagerResponse> {
+        let r = r.into_inner();
+        self.check_ns_if_set(&r.namespace)?;
+        Ok(Response::new(wd_api::set_manager(&self.engine, r)?))
+    }
+
+    async fn update_worker_deployment_version_metadata(
+        &self,
+        r: Request<wsv1::UpdateWorkerDeploymentVersionMetadataRequest>,
+    ) -> Res<wsv1::UpdateWorkerDeploymentVersionMetadataResponse> {
+        let r = r.into_inner();
+        self.check_ns_if_set(&r.namespace)?;
+        Ok(Response::new(wd_api::update_metadata(&self.engine, r)?))
+    }
+
+    async fn update_worker_deployment_version_compute_config(
+        &self,
+        r: Request<wsv1::UpdateWorkerDeploymentVersionComputeConfigRequest>,
+    ) -> Res<wsv1::UpdateWorkerDeploymentVersionComputeConfigResponse> {
+        let r = r.into_inner();
+        self.check_ns_if_set(&r.namespace)?;
+        Ok(Response::new(wd_api::update_compute_config(&self.engine, r)?))
+    }
+
+    async fn validate_worker_deployment_version_compute_config(
+        &self,
+        r: Request<wsv1::ValidateWorkerDeploymentVersionComputeConfigRequest>,
+    ) -> Res<wsv1::ValidateWorkerDeploymentVersionComputeConfigResponse> {
+        let r = r.into_inner();
+        self.check_ns_if_set(&r.namespace)?;
+        Ok(Response::new(wd_api::validate_compute_config(r)?))
     }
 }

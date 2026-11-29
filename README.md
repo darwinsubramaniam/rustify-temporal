@@ -42,6 +42,7 @@ client = await Client.connect("127.0.0.1:7233", namespace="default")
 | Durability | every change is written to SQLite in one transaction; open runs, timers, queued tasks and activity retries are restored after a restart |
 | Visibility | list, count (with `GROUP BY ExecutionStatus`), scan, list open/closed, `GetSearchAttributes`; the Go SQL visibility query language with the same results and errors as the Go server (408 side-by-side steps): system and custom search attributes, `AND`/`OR`/`NOT`, `BETWEEN`, `IN`, `STARTS_WITH`, `IS NULL`, `NOW() - '1h'`, Text and KeywordList matching, paging; custom search attribute aliases set with `UpdateNamespace` and checked at start |
 | Batch operations | start, stop, describe, list, same behaviour as the Go server (153 side-by-side steps): terminate, cancel, signal, delete, reset and workflow-options batches over a visibility query or a list of executions, the Go validation and errors, one running job per namespace, rate limit (`max_operations_per_second`, at most 50/s) and concurrency, progress counts, stop; jobs are system workflows like on the Go server and carry on after a restart |
+| Worker deployments | create, describe, list, delete deployments and versions, same behaviour as the Go server (370 side-by-side steps): versions registered by polls with deployment options, task queues per version, current and ramping versions (routing config, revision numbers, conflict tokens, no-change answers), manager identity, version metadata, statuses and drainage, `DescribeTaskQueue` versioning info, the Go limits (100 deployments per namespace, 100 versions per deployment, 100 task queues per version); restored after a restart. Tasks aren't routed by version yet |
 | Other | gRPC health service, gzip compression, `GetSystemInfo`, `GetClusterInfo` |
 
 ## Not yet
@@ -54,7 +55,7 @@ These answer with a clear error (`unimplemented` or `invalid argument`) instead 
 
 - Cron schedules on workflows (`cron_schedule`; the Schedules API is supported)
 - Nexus operations and update completion callbacks
-- Worker versioning / deployments, eager workflow start
+- Routing tasks by worker deployment version (pinned and auto-upgrade workflows, ramps), versioning overrides, the older build-id versioning APIs; eager workflow start
 - Archival, retention clean-up (closed runs are kept)
 - Batch reset-activities and activity-options operations leave activities unchanged (activity pause, reset and options are missing); standalone-activity batches are refused, as by default on the Go server
 - `ORDER BY` in visibility queries (refused, as by the Go server's SQL visibility store)
@@ -114,6 +115,8 @@ SDK workers / clients ──gRPC──► service.rs (WorkflowService)
                                ├─ vquery/       the visibility query language (parser, checks, SQL)
                                ├─ batch.rs      batch operations: jobs as system workflows, run by an
                                │                in-process worker per namespace
+                               ├─ deployments.rs worker deployments and versions (the Go deployment
+                               │                workflows' state, kept natively), task queue routing info
                                └─ sadefs.rs     search attribute definitions and aliases
                                    │
                                    ▼
@@ -141,6 +144,7 @@ cargo test                                         # unit tests
 ./scripts/namespace-parity.sh e2e/running_parity.py # history paging, delete, update-with-start, options, reset
 ./scripts/namespace-parity.sh e2e/schedule_parity.py # schedules: specs, triggers, backfills, overlap policies
 ./scripts/namespace-parity.sh e2e/visibility_parity.py # visibility queries, errors, custom search attributes, paging
+./scripts/namespace-parity.sh e2e/deployment_parity.py # worker deployments, versions, routing, drainage, limits
 ./scripts/sync-protos.sh --check                    # proto/ still matches the Go server's contract
 ```
 
