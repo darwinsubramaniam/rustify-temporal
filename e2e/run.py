@@ -425,6 +425,41 @@ async def t_schedule(c: Client):
         assert "not found" in e.message, e.message
 
 
+async def t_task_queue(c: Client):
+    from temporalio.api.taskqueue.v1 import RateLimit, TaskQueue
+    from temporalio.api.workflowservice.v1 import (
+        DescribeTaskQueueRequest,
+        ListTaskQueuePartitionsRequest,
+        UpdateTaskQueueConfigRequest,
+    )
+
+    ws = c.workflow_service
+    await c.execute_workflow(w.HelloWorkflow.run, "x", id=wid("tq"), task_queue=TQ)
+    for tq_type in (1, 2):  # the running SDK worker polls both queues
+        d = await ws.describe_task_queue(
+            DescribeTaskQueueRequest(namespace="default", task_queue=TaskQueue(name=TQ), task_queue_type=tq_type)
+        )
+        assert [p.identity for p in d.pollers] == [c.identity], d
+    d = await ws.describe_task_queue(
+        DescribeTaskQueueRequest(namespace="default", task_queue=TaskQueue(name=TQ), api_mode=1, report_pollers=True)
+    )
+    assert all(t.pollers for t in d.versions_info[""].types_info.values()), d
+    parts = await ws.list_task_queue_partitions(
+        ListTaskQueuePartitionsRequest(namespace="default", task_queue=TaskQueue(name=TQ))
+    )
+    assert [p.key for p in parts.workflow_task_queue_partitions][:2] == [TQ, f"/_sys/{TQ}/1"], parts
+    q = wid("tq-config")
+    rl = UpdateTaskQueueConfigRequest.RateLimitUpdate(rate_limit=RateLimit(requests_per_second=5), reason="e2e")
+    await ws.update_task_queue_config(
+        UpdateTaskQueueConfigRequest(namespace="default", task_queue=q, task_queue_type=2, update_queue_rate_limit=rl)
+    )
+    d = await ws.describe_task_queue(
+        DescribeTaskQueueRequest(namespace="default", task_queue=TaskQueue(name=q), task_queue_type=2, report_config=True)
+    )
+    assert d.config.queue_rate_limit.rate_limit.requests_per_second == 5, d
+    assert d.effective_rate_limit.requests_per_second == 5, d
+
+
 TESTS = [
     t_hello,
     t_activity_retry,
@@ -454,6 +489,7 @@ TESTS = [
     t_delete,
     t_history_pages,
     t_schedule,
+    t_task_queue,
 ]
 
 

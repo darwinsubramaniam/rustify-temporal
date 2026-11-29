@@ -21,7 +21,7 @@ impl Inner {
         identity: &str,
     ) -> R<Option<wsv1::PollWorkflowTaskQueueResponse>> {
         loop {
-            let t = match self.queue(ns, queue, QKind::Workflow).tasks.pop_front() {
+            let t = match self.pop_task(ns, queue, QKind::Workflow) {
                 Some(t) => t,
                 None => return Ok(None),
             };

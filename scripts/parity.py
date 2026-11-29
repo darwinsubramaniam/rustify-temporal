@@ -33,11 +33,11 @@ PARTIAL = {
     "SignalWithStartWorkflowExecution": "Same limits as StartWorkflowExecution.",
     "ListWorkflowExecutions": "Filters on WorkflowId, RunId, WorkflowType, TaskQueue, ExecutionStatus with = / != and AND only.",
     "CountWorkflowExecutions": "Same filters as List; no GROUP BY.",
-    "DescribeTaskQueue": "Recent pollers only; no backlog stats, rate limits or versioning info.",
+    "DescribeTaskQueue": "Matches the Go server (244-step check) in legacy and enhanced modes: pollers, backlog stats by priority, effective rate limit, config, task reachability, its 5 s cache. One queue stands for the Go server's 4 partitions (pollers and backlog show on the root); versioning info is the unversioned default (worker versioning is missing); the legacy status' read/ack levels are 0.",
     "DescribeWorkflowExecution": "No callbacks, pending Nexus operations or versioning info.",
     "RespondWorkflowTaskCompleted": "Matches the Go server (67-step and 101-step checks), including update messages, eager activities, size limits and retries; Nexus commands belong to that missing area.",
     "PollWorkflowTaskQueue": "Matches the Go server (67-step and 101-step checks), including update messages; worker-versioning and poller-autoscaling fields belong to those missing areas.",
-    "PollActivityTaskQueue": "No worker versioning, rate limiting or poller autoscaling hints.",
+    "PollActivityTaskQueue": "No worker versioning or poller autoscaling hints; worker-set rates are reported (DescribeTaskQueue) but not enforced.",
     "RecordActivityTaskHeartbeat": "Never reports activity paused or reset (those features are missing).",
     "RecordActivityTaskHeartbeatById": "Same as RecordActivityTaskHeartbeat.",
     "GetSystemInfo": "Reports the capabilities this server has (no Nexus, eager start, versioning).",
@@ -51,8 +51,11 @@ PARTIAL = {
     "UpdateSchedule": "Matches the Go server (224-step check): conflict tokens, policy and spec changes, memo updates refused as for workflow-backed schedules. Search attributes are not checked against registered ones.",
     "ListSchedules": "Filters on ScheduleId and TemporalSchedulePaused (= / !=, AND, OR, parentheses), paging; no custom search attributes.",
     "CountSchedules": "Same filters as ListSchedules; no GROUP BY.",
-    "ShutdownWorker": "Accepted and ignored.",
-    "RecordWorkerHeartbeat": "Accepted and ignored (worker list not kept).",
+    "ShutdownWorker": "Matches the Go server (244-step check): the worker's polls end and are refused for 30 s, it leaves the poller list, its last heartbeat is recorded, its sticky queue's pollers are forgotten. New sticky tasks still wait for the sticky timeout instead of moving to the normal queue at once.",
+    "UpdateTaskQueueConfig": "Matches the Go server (244-step check): validation, queue and fairness-key rate limits, fairness weight overrides, update metadata; persisted. The rates show in DescribeTaskQueue but dispatch is not throttled by them yet.",
+    "FetchWorkerConfig": "Answers like a Go server with worker commands turned off (its default).",
+    "UpdateWorkerConfig": "Answers like a Go server with worker commands turned off (its default).",
+    "PollWorkflowExecutionTimeSkipping": "Answers like a Go server with time skipping turned off (its default).",
 }
 
 # Notes for operations that match the Go server.
@@ -73,6 +76,11 @@ NOTES = {
     "PatchSchedule": "Trigger (fixed or current time), backfills (ten per pass), pause and unpause, as on the Go server (224-step check).",
     "DeleteSchedule": "The started workflows keep running; the id can be reused. Matches the Go server (224-step check).",
     "ListScheduleMatchingTimes": "Calendars, cron strings, intervals, time zones and DST, exclusions, start/end times and the Go server's deterministic jitter (224-step check). A search past 200,000 excluded times stops with Go's spec-limit error (Go's own limit is off by default).",
+    "RecordWorkerHeartbeat": "Kept in memory like the Go server: workers expire 5 minutes after their last heartbeat, a shutdown heartbeat removes them.",
+    "ListWorkers": "Same query language as the Go server (fields, operators, its syntax errors), paging, system workers.",
+    "CountWorkers": "Same query language as ListWorkers.",
+    "DescribeWorker": "By worker instance key.",
+    "ListTaskQueuePartitions": "The Go server's 4 partitions per queue, all owned by this server.",
 }
 
 GROUPS = [
@@ -151,9 +159,11 @@ p("")
 p("Behaviour is checked step by step against the Go server with `scripts/namespace-parity.sh`:")
 p("namespaces (38 steps), workflow tasks (`e2e/wft_parity.py`, 67 steps), workflow updates")
 p("(`e2e/update_parity.py`, 101 steps), running workflows (`e2e/running_parity.py`, 137 steps:")
-p("history paging, delete, update-with-start, options, pause, reset) and schedules")
+p("history paging, delete, update-with-start, options, pause, reset), schedules")
 p("(`e2e/schedule_parity.py`, 224 steps: specs, triggers, backfills, overlap policies, pause,")
-p("remaining actions, results, list), all identical. Deprecated")
+p("remaining actions, results, list) and workers and task queues")
+p("(`e2e/task_queue_parity.py`, 244 steps: DescribeTaskQueue, pollers, stats, config, worker registry,")
+p("shutdown), all identical. Deprecated")
 p("namespaces refuse new workflows, deleted ones refuse everything but describe and list.\n")
 p("Everything a worker needs to run workflows (start, workflow and activity tasks, timers, signals,")
 p("queries, updates, children, continue-as-new, retries, cancel, terminate, history) is in the ✅ and 🟡 rows.\n")
