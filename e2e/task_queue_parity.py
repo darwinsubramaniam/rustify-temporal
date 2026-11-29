@@ -256,7 +256,9 @@ async def s_pollers(c):
     out["identity too long"] = await raw(pw, W(namespace=ns(), task_queue=q, identity="i" * 256), 3)
     out["identity at the limit"] = await raw(pa, A(namespace=ns(), task_queue=q, identity="i" * 255), 3)
     out["short poll, identity too long"] = await raw(pa, A(namespace=ns(), task_queue=q, identity="i" * 256), 1)
-    out["identity too long, unknown namespace"] = await raw(pw, W(namespace="nope", task_queue=q, identity="i" * 256), 3)
+    out["identity too long, unknown namespace"] = await raw(
+        pw, W(namespace="nope", task_queue=q, identity="i" * 256), 3
+    )
     sticky = uniq("sticky")
     await poll_wf(c, "", "sw", tq=TaskQueue(name=sticky, kind=STICKY, normal_name=tq))
     out["sticky poller"] = await describe(c, tq=TaskQueue(name=sticky, kind=STICKY, normal_name=tq))
@@ -269,7 +271,9 @@ async def s_stats(c):
     out = {}
 
     async def describe(c, name, **kw):  # without pollers: on the Go server they depend on the partition a poll hit
-        return await call(c.workflow_service.describe_task_queue(dtq(name, **kw)), lambda d: d.pop("pollers", 0) and d or d)
+        return await call(
+            c.workflow_service.describe_task_queue(dtq(name, **kw)), lambda d: d.pop("pollers", 0) and d or d
+        )
 
     async def start(priority=None):
         await ws.start_workflow_execution(
@@ -355,7 +359,9 @@ async def s_config(c):
 
     out = {}
     out["describe before"] = await describe(c, tq, task_queue_type=ACT, report_config=True)
-    out["set queue rate"] = await up(identity="me", update_queue_rate_limit=RL(rate_limit=RateLimit(requests_per_second=10), reason="r1"))
+    out["set queue rate"] = await up(
+        identity="me", update_queue_rate_limit=RL(rate_limit=RateLimit(requests_per_second=10), reason="r1")
+    )
     await asyncio.sleep(0.5)
     out["describe activity"] = await describe(c, tq, task_queue_type=ACT, report_config=True)
     out["describe workflow"] = await describe(c, tq, report_config=True)
@@ -371,7 +377,9 @@ async def s_config(c):
     out["rate zero"] = await up(update_queue_rate_limit=RL(rate_limit=RateLimit(requests_per_second=0)))
     await asyncio.sleep(0.5)
     out["describe rate zero"] = await describe(c, tq, task_queue_type=ACT)
-    out["rate above the system rate"] = await up(update_queue_rate_limit=RL(rate_limit=RateLimit(requests_per_second=5000)))
+    out["rate above the system rate"] = await up(
+        update_queue_rate_limit=RL(rate_limit=RateLimit(requests_per_second=5000))
+    )
     await asyncio.sleep(0.5)
     out["describe above the system rate"] = await describe(c, tq, task_queue_type=ACT)
     out["rate just below"] = await up(update_queue_rate_limit=RL(rate_limit=RateLimit(requests_per_second=3999)))
@@ -392,9 +400,13 @@ async def s_config(c):
     out["new queue, empty update"] = await up(task_queue=uniq("cfg2"))
     out["empty queue name"] = await up(task_queue="")
     out["long queue name"] = await up(task_queue="q" * 300)
-    out["reason too long without a rate"] = await up(task_queue=uniq("cfg3"), update_queue_rate_limit=RL(reason="x" * 1001))
+    out["reason too long without a rate"] = await up(
+        task_queue=uniq("cfg3"), update_queue_rate_limit=RL(reason="x" * 1001)
+    )
     # Errors.
-    out["workflow rate"] = await up(task_queue_type=WF, update_queue_rate_limit=RL(rate_limit=RateLimit(requests_per_second=1)))
+    out["workflow rate"] = await up(
+        task_queue_type=WF, update_queue_rate_limit=RL(rate_limit=RateLimit(requests_per_second=1))
+    )
     out["workflow fairness rate"] = await up(
         task_queue_type=WF, update_fairness_key_rate_limit_default=RL(rate_limit=RateLimit(requests_per_second=1))
     )
@@ -402,7 +414,9 @@ async def s_config(c):
     out["negative fairness rate"] = await up(
         update_fairness_key_rate_limit_default=RL(rate_limit=RateLimit(requests_per_second=-2), reason="x")
     )
-    out["reason too long"] = await up(update_queue_rate_limit=RL(rate_limit=RateLimit(requests_per_second=1), reason="x" * 1001))
+    out["reason too long"] = await up(
+        update_queue_rate_limit=RL(rate_limit=RateLimit(requests_per_second=1), reason="x" * 1001)
+    )
     out["fairness reason too long"] = await up(
         update_fairness_key_rate_limit_default=RL(rate_limit=RateLimit(requests_per_second=1), reason="y" * 1001)
     )
@@ -497,8 +511,13 @@ async def s_workers(c):
             heartbeat_time={"seconds": 1800000000},
             plugins=[],
         ),
-        hb("k2", worker_identity="w2", task_queue="tqb", status=2,
-           deployment_version=WorkerDeploymentVersion(deployment_name="dep", build_id="b7")),
+        hb(
+            "k2",
+            worker_identity="w2",
+            task_queue="tqb",
+            status=2,
+            deployment_version=WorkerDeploymentVersion(deployment_name="dep", build_id="b7"),
+        ),
         hb("k3", task_queue="temporal-sys-per-ns-tq"),
         hb(""),
     )
@@ -526,7 +545,7 @@ async def s_workers(c):
         "WorkerStatus = 'ShuttingDown'",
         "Status = 'WORKER_STATUS_RUNNING'",
         "`Status` = 'Running'",
-        "TaskQueue = \"tqb\"",
+        'TaskQueue = "tqb"',
         "TaskQueue <> 'x' and (SdkName = 'py' or HostName = 'zz')",
         "DeploymentName = 'dep' AND BuildId = 'b7'",
         "WorkerIdentity != 'w1'",
@@ -600,13 +619,19 @@ async def s_workers(c):
     out["list with a query"] = await lw(query="TaskQueue starts_with 'tq'", include_system_workers=True)
     out["list, page with a query"] = await lw(query="TaskQueue != 'none'", page_size=1)
     out["describe"] = await call(ws.describe_worker(DescribeWorkerRequest(namespace=ns(), worker_instance_key="k1")))
-    out["describe empty key"] = await call(ws.describe_worker(DescribeWorkerRequest(namespace=ns(), worker_instance_key="")))
-    out["describe unknown"] = await call(ws.describe_worker(DescribeWorkerRequest(namespace=ns(), worker_instance_key="zz")))
+    out["describe empty key"] = await call(
+        ws.describe_worker(DescribeWorkerRequest(namespace=ns(), worker_instance_key=""))
+    )
+    out["describe unknown"] = await call(
+        ws.describe_worker(DescribeWorkerRequest(namespace=ns(), worker_instance_key="zz"))
+    )
     out["describe, unknown namespace"] = await call(
         ws.describe_worker(DescribeWorkerRequest(namespace="nope", worker_instance_key="k1"))
     )
     out["update"] = await rec(hb("k1", worker_identity="w1b", task_queue="tqa", status=1))
-    out["describe after update"] = await call(ws.describe_worker(DescribeWorkerRequest(namespace=ns(), worker_instance_key="k1")))
+    out["describe after update"] = await call(
+        ws.describe_worker(DescribeWorkerRequest(namespace=ns(), worker_instance_key="k1"))
+    )
     out["shutdown heartbeat"] = await rec(hb("k2", status=3), hb("never-seen", status=3))
     out["list after shutdown"] = await lw()
     out["shutdown worker with heartbeat"] = await call(
@@ -616,7 +641,9 @@ async def s_workers(c):
         ws.shutdown_worker(ShutdownWorkerRequest(namespace=ns(), worker_heartbeat=hb("k5", task_queue="tq5", status=1)))
     )
     out["list at the end"] = await lw(include_system_workers=True)
-    out["describe removed"] = await call(ws.describe_worker(DescribeWorkerRequest(namespace=ns(), worker_instance_key="k1")))
+    out["describe removed"] = await call(
+        ws.describe_worker(DescribeWorkerRequest(namespace=ns(), worker_instance_key="k1"))
+    )
     return out
 
 
@@ -639,11 +666,9 @@ async def s_other_namespace(c):
     out["describe worker after an empty heartbeat"] = await call(
         ws.describe_worker(DescribeWorkerRequest(namespace=other, worker_instance_key="k"))
     )
-    out["deprecate"] = (
-        await call(
-            ws.update_namespace(UpdateNamespaceRequest(namespace=other, update_info=UpdateNamespaceInfo(state=2))),
-            lambda d: d["namespaceInfo"]["state"],
-        )
+    out["deprecate"] = await call(
+        ws.update_namespace(UpdateNamespaceRequest(namespace=other, update_info=UpdateNamespaceInfo(state=2))),
+        lambda d: d["namespaceInfo"]["state"],
     )
     await asyncio.sleep(1)
     out["heartbeat, deprecated"] = await call(
@@ -701,7 +726,9 @@ async def s_shutdown(c):
     await poll_act(c, tq3, "sw4", worker_instance_key=k4)
     out["shutdown, activity only"] = await call(
         ws.shutdown_worker(
-            ShutdownWorkerRequest(namespace=ns(), worker_instance_key=k4, task_queue=tq3, identity="sw4", task_queue_types=[ACT])
+            ShutdownWorkerRequest(
+                namespace=ns(), worker_instance_key=k4, task_queue=tq3, identity="sw4", task_queue_types=[ACT]
+            )
         )
     )
     out["workflow poller kept"] = await spread(c, tq3)

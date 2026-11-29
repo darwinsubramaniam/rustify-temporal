@@ -454,7 +454,9 @@ async def t_task_queue(c: Client):
         UpdateTaskQueueConfigRequest(namespace="default", task_queue=q, task_queue_type=2, update_queue_rate_limit=rl)
     )
     d = await ws.describe_task_queue(
-        DescribeTaskQueueRequest(namespace="default", task_queue=TaskQueue(name=q), task_queue_type=2, report_config=True)
+        DescribeTaskQueueRequest(
+            namespace="default", task_queue=TaskQueue(name=q), task_queue_type=2, report_config=True
+        )
     )
     assert d.config.queue_rate_limit.rate_limit.requests_per_second == 5, d
     assert d.effective_rate_limit.requests_per_second == 5, d
