@@ -719,13 +719,7 @@ impl Inner {
             });
         }
         if p.kind == enums::TaskQueueKind::Normal {
-            #[allow(deprecated)]
-            let info = taskqueue::TaskQueueVersioningInfo {
-                current_version: "__unversioned__".into(),
-                update_time: Some(go_zero_time()),
-                ..Default::default()
-            };
-            resp.versioning_info = Some(info);
+            resp.versioning_info = Some(self.task_queue_versioning_info(ns, &p.base, kind, go_zero_time()));
         }
         if r.report_stats {
             if !p.is_root() {

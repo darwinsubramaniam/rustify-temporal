@@ -129,3 +129,5 @@ jobs:
         run: TEMPORAL_SRC="$GITHUB_WORKSPACE/.ci/temporal" ./scripts/namespace-parity.sh e2e/visibility_parity.py
       - name: Batch operations - same steps on the Go server and rustify-temporal
         run: TEMPORAL_SRC="$GITHUB_WORKSPACE/.ci/temporal" ./scripts/namespace-parity.sh e2e/batch_parity.py
+      - name: Worker deployments - same steps on the Go server and rustify-temporal
+        run: TEMPORAL_SRC="$GITHUB_WORKSPACE/.ci/temporal" ./scripts/namespace-parity.sh e2e/deployment_parity.py

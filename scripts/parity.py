@@ -31,12 +31,12 @@ implemented = set(re.findall(r"async fn (\w+)\(", (ROOT / "src/service.rs").read
 PARTIAL = {
     "StartWorkflowExecution": "No cron schedules, eager workflow start, completion callbacks, versioning override or request links.",
     "SignalWithStartWorkflowExecution": "Same limits as StartWorkflowExecution.",
-    "DescribeTaskQueue": "Matches the Go server (264-step check) in legacy and enhanced modes: pollers, backlog stats by priority, effective rate limit, config, task reachability, its 5 s cache. One queue stands for the Go server's 4 partitions (pollers and backlog show on the root); versioning info is the unversioned default (worker versioning is missing); the legacy status' read/ack levels are 0.",
+    "DescribeTaskQueue": "Matches the Go server (264-step check) in legacy and enhanced modes: pollers, backlog stats by priority, effective rate limit, config, task reachability, its 5 s cache. One queue stands for the Go server's 4 partitions (pollers and backlog show on the root); versioning info (current and ramping version) comes from the worker deployments the queue is in, as on the Go server (374-step deployment check), but per-version stats are missing (tasks aren't routed by version yet); the legacy status' read/ack levels are 0.",
     "ListArchivedWorkflowExecutions": "Answers like a Go server whose namespaces have visibility archival off (archival isn't supported).",
     "DescribeWorkflowExecution": "No callbacks, pending Nexus operations or versioning info.",
     "RespondWorkflowTaskCompleted": "Matches the Go server (67-step and 101-step checks), including update messages, eager activities, size limits and retries; Nexus commands belong to that missing area.",
-    "PollWorkflowTaskQueue": "Matches the Go server (67-step and 101-step checks), including update messages; worker-versioning and poller-autoscaling fields belong to those missing areas.",
-    "PollActivityTaskQueue": "No worker versioning or poller autoscaling hints; worker-set rates are reported (DescribeTaskQueue) but not enforced.",
+    "PollWorkflowTaskQueue": "Matches the Go server (67-step and 101-step checks), including update messages. Versioned deployment options register the version on the queue like the Go server (374-step deployment check), but tasks aren't routed by version yet; poller autoscaling hints are missing.",
+    "PollActivityTaskQueue": "Versioned deployment options register the version on the queue (374-step deployment check), but tasks aren't routed by version yet; no poller autoscaling hints; worker-set rates are reported (DescribeTaskQueue) but not enforced.",
     "RecordActivityTaskHeartbeat": "Never reports activity paused or reset (those features are missing).",
     "RecordActivityTaskHeartbeatById": "Same as RecordActivityTaskHeartbeat.",
     "GetSystemInfo": "Reports the capabilities this server has (no Nexus, eager start, versioning).",
@@ -55,6 +55,12 @@ PARTIAL = {
     "FetchWorkerConfig": "Answers like a Go server with worker commands turned off (its default).",
     "UpdateWorkerConfig": "Answers like a Go server with worker commands turned off (its default).",
     "PollWorkflowExecutionTimeSkipping": "Answers like a Go server with time skipping turned off (its default).",
+    "SetWorkerDeploymentCurrentVersion": "Matches the Go server (374-step check): routing config with revision numbers, conflict tokens, no-change answers, manager identity, allow-no-pollers, version statuses and drainage, propagation to the task queues of the versions involved. Tasks aren't routed by version yet, so the missing-task-queue check never finds work for a version's queue.",
+    "SetWorkerDeploymentRampingVersion": "Matches the Go server (374-step check): ramping a version or unversioned, percentage changes, unsetting, the same checks as setting the current version. Tasks aren't routed by version yet (ramps don't split work), so the missing-task-queue check never finds work for a version's queue.",
+    "DescribeWorkerDeploymentVersion": "Matches the Go server (374-step check): status, routing times, task queues, drainage, metadata, last modifier. Task queue stats are always empty: tasks aren't routed to version queues yet.",
+    "DeleteWorkerDeploymentVersion": "Matches the Go server (374-step check): current/ramping, draining (unless skipped), active pollers and manager checks, removal from the version's task queues. Drainage ends after the Go grace period (3 minutes) as no workflow can be pinned to a version yet.",
+    "UpdateWorkerDeploymentVersionComputeConfig": "Answers like a Go server with the worker controller off (`workercontroller.enabled`, its default).",
+    "ValidateWorkerDeploymentVersionComputeConfig": "Answers like a Go server with the worker controller off (`workercontroller.enabled`, its default).",
     "StartBatchOperation": "Matches the Go server (153-step check): every workflow operation (terminate, cancel, signal, delete, reset, workflow options), selection by query, executions or target executions, its validation and errors, the 1-job-per-namespace limit, rate limit and concurrency, progress, restart. Reset-activities and activity-options batches count runs like the Go server but leave their activities unchanged (activity reset and options belong to the missing activity-control area); standalone-activity operations are refused, as by default.",
 }
 
@@ -90,6 +96,13 @@ NOTES = {
     "StopBatchOperation": "Terminates the job's system workflow, like the Go server; operations already made stay.",
     "DescribeBatchOperation": "Type, state, counts (heartbeated progress while running, final stats after), identity, reason, query, executions.",
     "ListBatchOperations": "The namespace's batch jobs, newest first, with paging.",
+    "CreateWorkerDeployment": "Matches the Go server (374-step check): request-id idempotency, conflicts with created and poll-created deployments, the 100-per-namespace limit. Deployments are kept natively, not as `temporal-sys-worker-deployment` system workflows, so those don't show in workflow listings.",
+    "CreateWorkerDeploymentVersion": "Request-id idempotency, conflicts, the 100-versions limit (the oldest deletable version makes room, as on the Go server); compute configs are refused as with the worker controller off (its default).",
+    "DescribeWorkerDeployment": "Version summaries, routing config and revision, manager, last modifier, conflict token. The routing config update is always complete (propagation happens in the same change).",
+    "ListWorkerDeployments": "Latest change first like the Go server's visibility listing, with routing config and latest/current/ramping version summaries; paging.",
+    "DeleteWorkerDeployment": "Refused while versions remain; later updates see a completed deployment like on the Go server.",
+    "SetWorkerDeploymentManager": "Self or another identity, unset, no-change answers, conflict tokens; routing changes and deletes by others are refused.",
+    "UpdateWorkerDeploymentVersionMetadata": "Upserts and removals, version string or object.",
 }
 
 GROUPS = [
@@ -174,7 +187,9 @@ p("remaining actions, results, list), workers and task queues")
 p("(`e2e/task_queue_parity.py`, 264 steps: DescribeTaskQueue, pollers, stats, config, worker registry,")
 p("shutdown) and visibility (`e2e/visibility_parity.py`, 408 steps: queries, errors, custom search")
 p("attributes, paging, the older list APIs) and batch operations (`e2e/batch_parity.py`, 153 steps:")
-p("every operation type, validation, limits, stop, progress, listing), all identical. Deprecated")
+p("every operation type, validation, limits, stop, progress, listing) and worker deployments")
+p("(`e2e/deployment_parity.py`, 374 steps: create, describe, list, delete, versions from polls, current and")
+p("ramping versions, manager, metadata, drainage, task queue versioning info, limits), all identical. Deprecated")
 p("namespaces refuse new workflows, deleted ones refuse everything but describe and list.\n")
 p("Everything a worker needs to run workflows (start, workflow and activity tasks, timers, signals,")
 p("queries, updates, children, continue-as-new, retries, cancel, terminate, history) is in the ✅ and 🟡 rows.\n")
@@ -275,7 +290,12 @@ for row in [
     ("Continue-as-new suggestion", "✅", "✅ Yes", "At 4096 events or 4 MB of history."),
     ("Eager activities", "✅", "✅ Yes", "Handed back in the workflow task completion response."),
     ("Eager workflow start", "✅", "❌ No", "SDKs fall back to normal dispatch."),
-    ("Worker versioning (build ids, deployments)", "✅", "❌ No", ""),
+    (
+        "Worker versioning (build ids, deployments)",
+        "✅",
+        "🟡 Partial",
+        "Worker deployments, their versions and routing config are kept and reported like the Go server; tasks aren't routed by version yet, and the older build-id APIs are missing.",
+    ),
     ("Completion callbacks and links", "✅", "❌ No", ""),
 ]:
     p("| " + " | ".join(row) + " |")
