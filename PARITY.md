@@ -27,7 +27,7 @@ remaining actions, results, list), workers and task queues
 shutdown) and visibility (`e2e/visibility_parity.py`, 408 steps: queries, errors, custom search
 attributes, paging, the older list APIs) and batch operations (`e2e/batch_parity.py`, 153 steps:
 every operation type, validation, limits, stop, progress, listing) and worker deployments
-(`e2e/deployment_parity.py`, 370 steps: create, describe, list, delete, versions from polls, current and
+(`e2e/deployment_parity.py`, 374 steps: create, describe, list, delete, versions from polls, current and
 ramping versions, manager, metadata, drainage, task queue versioning info, limits), all identical. Deprecated
 namespaces refuse new workflows, deleted ones refuse everything but describe and list.
 
@@ -50,7 +50,7 @@ queries, updates, children, continue-as-new, retries, cancel, terminate, history
 
 | Operation | rustify | Notes |
 |---|---|---|
-| `PollWorkflowTaskQueue` | 🟡 Partial | Matches the Go server (67-step and 101-step checks), including update messages. Versioned deployment options register the version on the queue like the Go server (370-step deployment check), but tasks aren't routed by version yet; poller autoscaling hints are missing. |
+| `PollWorkflowTaskQueue` | 🟡 Partial | Matches the Go server (67-step and 101-step checks), including update messages. Versioned deployment options register the version on the queue like the Go server (374-step deployment check), but tasks aren't routed by version yet; poller autoscaling hints are missing. |
 | `ResetStickyTaskQueue` | ✅ Yes | A waiting sticky task moves to the normal queue. |
 | `RespondWorkflowTaskCompleted` | 🟡 Partial | Matches the Go server (67-step and 101-step checks), including update messages, eager activities, size limits and retries; Nexus commands belong to that missing area. |
 | `RespondWorkflowTaskFailed` | ✅ Yes | Retries are transient (not written to history) like the Go server. |
@@ -59,7 +59,7 @@ queries, updates, children, continue-as-new, retries, cancel, terminate, history
 
 | Operation | rustify | Notes |
 |---|---|---|
-| `PollActivityTaskQueue` | 🟡 Partial | Versioned deployment options register the version on the queue (370-step deployment check), but tasks aren't routed by version yet; no poller autoscaling hints; worker-set rates are reported (DescribeTaskQueue) but not enforced. |
+| `PollActivityTaskQueue` | 🟡 Partial | Versioned deployment options register the version on the queue (374-step deployment check), but tasks aren't routed by version yet; no poller autoscaling hints; worker-set rates are reported (DescribeTaskQueue) but not enforced. |
 | `RecordActivityTaskHeartbeat` | 🟡 Partial | Never reports activity paused or reset (those features are missing). |
 | `RecordActivityTaskHeartbeatById` | 🟡 Partial | Same as RecordActivityTaskHeartbeat. |
 | `RespondActivityTaskCanceled` | ✅ Yes |  |
@@ -146,16 +146,16 @@ queries, updates, children, continue-as-new, retries, cancel, terminate, history
 
 | Operation | rustify | Notes |
 |---|---|---|
-| `CreateWorkerDeployment` | ✅ Yes | Matches the Go server (370-step check): request-id idempotency, conflicts with created and poll-created deployments, the 100-per-namespace limit. Deployments are kept natively, not as `temporal-sys-worker-deployment` system workflows, so those don't show in workflow listings. |
+| `CreateWorkerDeployment` | ✅ Yes | Matches the Go server (374-step check): request-id idempotency, conflicts with created and poll-created deployments, the 100-per-namespace limit. Deployments are kept natively, not as `temporal-sys-worker-deployment` system workflows, so those don't show in workflow listings. |
 | `CreateWorkerDeploymentVersion` | ✅ Yes | Request-id idempotency, conflicts, the 100-versions limit (the oldest deletable version makes room, as on the Go server); compute configs are refused as with the worker controller off (its default). |
 | `DeleteWorkerDeployment` | ✅ Yes | Refused while versions remain; later updates see a completed deployment like on the Go server. |
-| `DeleteWorkerDeploymentVersion` | 🟡 Partial | Matches the Go server (370-step check): current/ramping, draining (unless skipped), active pollers and manager checks, removal from the version's task queues. Drainage ends after the Go grace period (3 minutes) as no workflow can be pinned to a version yet. |
+| `DeleteWorkerDeploymentVersion` | 🟡 Partial | Matches the Go server (374-step check): current/ramping, draining (unless skipped), active pollers and manager checks, removal from the version's task queues. Drainage ends after the Go grace period (3 minutes) as no workflow can be pinned to a version yet. |
 | `DescribeWorkerDeployment` | ✅ Yes | Version summaries, routing config and revision, manager, last modifier, conflict token. The routing config update is always complete (propagation happens in the same change). |
-| `DescribeWorkerDeploymentVersion` | 🟡 Partial | Matches the Go server (370-step check): status, routing times, task queues, drainage, metadata, last modifier. Task queue stats are always empty: tasks aren't routed to version queues yet. |
+| `DescribeWorkerDeploymentVersion` | 🟡 Partial | Matches the Go server (374-step check): status, routing times, task queues, drainage, metadata, last modifier. Task queue stats are always empty: tasks aren't routed to version queues yet. |
 | `ListWorkerDeployments` | ✅ Yes | Latest change first like the Go server's visibility listing, with routing config and latest/current/ramping version summaries; paging. |
-| `SetWorkerDeploymentCurrentVersion` | 🟡 Partial | Matches the Go server (370-step check): routing config with revision numbers, conflict tokens, no-change answers, manager identity, allow-no-pollers, version statuses and drainage, propagation to the task queues of the versions involved. Tasks aren't routed by version yet, so the missing-task-queue check never finds work for a version's queue. |
+| `SetWorkerDeploymentCurrentVersion` | 🟡 Partial | Matches the Go server (374-step check): routing config with revision numbers, conflict tokens, no-change answers, manager identity, allow-no-pollers, version statuses and drainage, propagation to the task queues of the versions involved. Tasks aren't routed by version yet, so the missing-task-queue check never finds work for a version's queue. |
 | `SetWorkerDeploymentManager` | ✅ Yes | Self or another identity, unset, no-change answers, conflict tokens; routing changes and deletes by others are refused. |
-| `SetWorkerDeploymentRampingVersion` | 🟡 Partial | Matches the Go server (370-step check): ramping a version or unversioned, percentage changes, unsetting, the same checks as setting the current version. Tasks aren't routed by version yet (ramps don't split work), so the missing-task-queue check never finds work for a version's queue. |
+| `SetWorkerDeploymentRampingVersion` | 🟡 Partial | Matches the Go server (374-step check): ramping a version or unversioned, percentage changes, unsetting, the same checks as setting the current version. Tasks aren't routed by version yet (ramps don't split work), so the missing-task-queue check never finds work for a version's queue. |
 | `UpdateWorkerDeploymentVersionComputeConfig` | 🟡 Partial | Answers like a Go server with the worker controller off (`workercontroller.enabled`, its default). |
 | `UpdateWorkerDeploymentVersionMetadata` | ✅ Yes | Upserts and removals, version string or object. |
 | `ValidateWorkerDeploymentVersionComputeConfig` | 🟡 Partial | Answers like a Go server with the worker controller off (`workercontroller.enabled`, its default). |
@@ -175,7 +175,7 @@ queries, updates, children, continue-as-new, retries, cancel, terminate, history
 | Operation | rustify | Notes |
 |---|---|---|
 | `CountWorkers` | ✅ Yes | Same query language as ListWorkers. |
-| `DescribeTaskQueue` | 🟡 Partial | Matches the Go server (264-step check) in legacy and enhanced modes: pollers, backlog stats by priority, effective rate limit, config, task reachability, its 5 s cache. One queue stands for the Go server's 4 partitions (pollers and backlog show on the root); versioning info (current and ramping version) comes from the worker deployments the queue is in, as on the Go server (370-step deployment check), but per-version stats are missing (tasks aren't routed by version yet); the legacy status' read/ack levels are 0. |
+| `DescribeTaskQueue` | 🟡 Partial | Matches the Go server (264-step check) in legacy and enhanced modes: pollers, backlog stats by priority, effective rate limit, config, task reachability, its 5 s cache. One queue stands for the Go server's 4 partitions (pollers and backlog show on the root); versioning info (current and ramping version) comes from the worker deployments the queue is in, as on the Go server (374-step deployment check), but per-version stats are missing (tasks aren't routed by version yet); the legacy status' read/ack levels are 0. |
 | `DescribeWorker` | ✅ Yes | By worker instance key. |
 | `FetchWorkerConfig` | 🟡 Partial | Answers like a Go server with worker commands turned off (its default). |
 | `ListTaskQueuePartitions` | ✅ Yes | The Go server's 4 partitions per queue, all owned by this server. |

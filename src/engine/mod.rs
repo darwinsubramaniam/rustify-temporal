@@ -625,6 +625,7 @@ impl Inner {
     pub fn commit(&mut self) -> R<()> {
         self.enforce_history_limits();
         self.run_actions();
+        self.stage_deployments();
         if self.dirty.is_empty() {
             return self.store.flush_schedules().map_err(internal);
         }

@@ -18,12 +18,15 @@ pub use visibility::{
 mod batch_progress;
 #[path = "store_deployments.rs"]
 mod deployments;
+pub use deployments::Write as DeploymentWrite;
 
 pub struct Store {
     conn: Connection,
     /// Schedule rows to write (None: delete) with the next save, in the same transaction as the
     /// runs the schedules started.
     pending_schedules: std::collections::HashMap<(String, String), Option<Vec<u8>>>,
+    /// Worker deployment rows to write with the next save, in one transaction.
+    pending_deployments: Vec<deployments::Write>,
     /// The database file (`:memory:` for an in-memory one).
     path: String,
     /// What was last written for each open run's visibility record, so unchanged records
@@ -112,6 +115,7 @@ impl Store {
         Ok(Store {
             conn,
             pending_schedules: Default::default(),
+            pending_deployments: Vec::new(),
             path: path.to_string(),
             vis_seen: Default::default(),
             vis_staged: Vec::new(),
@@ -170,13 +174,15 @@ impl Store {
 
     /// Write queued schedule rows on their own (when no run changed).
     pub fn flush_schedules(&mut self) -> Result<()> {
-        if self.pending_schedules.is_empty() {
+        if self.pending_schedules.is_empty() && self.pending_deployments.is_empty() {
             return Ok(());
         }
         let tx = self.conn.transaction()?;
         Self::write_schedules(&tx, &self.pending_schedules)?;
+        deployments::write(&tx, &self.pending_deployments)?;
         tx.commit()?;
         self.pending_schedules.clear();
+        self.pending_deployments.clear();
         Ok(())
     }
 
@@ -273,9 +279,11 @@ impl Store {
             }
         }
         Self::write_schedules(&tx, &self.pending_schedules)?;
+        deployments::write(&tx, &self.pending_deployments)?;
         let vis = visibility::write_rows(&tx, &std::mem::take(&mut self.vis_staged), &self.vis_seen)?;
         tx.commit()?;
         self.pending_schedules.clear();
+        self.pending_deployments.clear();
         self.remember_visibility(vis);
         Ok(())
     }

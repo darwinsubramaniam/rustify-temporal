@@ -854,6 +854,11 @@ async def s_routing(c):
         "", identity="op", allow_no_pollers=True
     )
     out["describe the unversioned-started deployment"] = await g.settled()
+    h = D(c, "dep-route-stale")
+    out["set current, unknown deployment, no pollers allowed, stale token"] = await h.set_current(
+        "b1", identity="op", allow_no_pollers=True, conflict_token=b"stale"
+    )
+    out["describe the deployment the refused update started"] = await h.settled()
     return out
 
 
@@ -883,6 +888,18 @@ async def s_manager(c):
     out["unset manager again"] = await d.set_manager("carol", manager="")
     out["set manager, no choice given"] = await d.set_manager("dave")
     out["describe at the end"] = await d.describe()
+    # Back-to-back changes get different tokens.
+    r1 = await d.set_current_raw("b1", identity="carol")
+    r2 = await raw(
+        c.workflow_service.set_worker_deployment_manager(
+            SetWorkerDeploymentManagerRequest(
+                namespace=ns(), deployment_name=d.name, identity="carol", manager_identity="erin"
+            )
+        )
+    )
+    out["routing change then manager change: tokens differ"] = (
+        not isinstance(r1, dict) and not isinstance(r2, dict) and token_of(r1) != token_of(r2)
+    )
     return out
 
 
@@ -925,6 +942,9 @@ async def s_delete(c):
     await poll(c, "delete-tq", opts("dep-delete-poll", "p2"), identity="w")
     out["delete polled version"] = await e.delete_version("p1", identity="op")
     out["describe polled deployment"] = await e.describe()
+    # A poller without an identity isn't recorded, so it doesn't stop the delete.
+    await poll(c, "delete-tq2", opts("dep-delete-poll", "p3"), identity="")
+    out["delete version polled without identity"] = await e.delete_version("p3", identity="op")
     return out
 
 

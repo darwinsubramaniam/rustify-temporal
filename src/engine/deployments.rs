@@ -115,12 +115,47 @@ pub struct State {
     scheduled: HashSet<(String, String, String)>,
     /// Deleted deployments and versions (on the Go server, completed workflows: updates to them
     /// fail with "workflow execution already completed").
-    closed_deps: HashSet<(String, String)>,
-    closed_versions: HashSet<(String, String, String)>,
+    /// -> when they were deleted (they expire after the namespace's retention, like Go's
+    /// completed workflows).
+    closed_deps: HashMap<(String, String), i64>,
+    closed_versions: HashMap<(String, String, String), i64>,
+    /// Rows changed by the current change, written with the engine's next save.
+    dirty: HashSet<RowKey>,
+    /// Each task queue's routing, computed from its deployment data (see [`Inner::tq_routing`]).
+    routing: HashMap<(String, String, i32), TqRouting>,
+    /// When tombstones and idle poller entries were last swept.
+    last_sweep_ms: i64,
     /// Pollers per version and task queue: (namespace, task queue, type, deployment, build id)
     /// -> identity -> last poll (Go: the poller history of the version's physical queue).
     pollers: HashMap<VersionQueue, HashMap<String, i64>>,
 }
+
+/// A saved row: a deployment, a version or a task queue's deployment data.
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+enum RowKey {
+    Dep(String, String),
+    Version(String, String, String),
+    Tq(String, String, i32),
+}
+
+/// A deleted deployment's or version's row: a 0 byte (never the start of a saved state message)
+/// and the time of the delete.
+fn tombstone(ms: i64) -> Vec<u8> {
+    let mut b = vec![0u8];
+    b.extend_from_slice(&ms.to_be_bytes());
+    b
+}
+
+fn tombstone_time(b: &[u8]) -> Option<i64> {
+    match b {
+        [] => Some(0),
+        [0, rest @ ..] if rest.len() == 8 => Some(i64::from_be_bytes(rest.try_into().ok()?)),
+        _ => None,
+    }
+}
+
+/// How often tombstones and idle poller entries are swept.
+const SWEEP_EVERY_MS: i64 = 60_000;
 
 /// A version's queue: (namespace, task queue, type, deployment, build id).
 type VersionQueue = (String, String, i32, String, String);
@@ -490,85 +525,288 @@ enum DeleteCheck {
 // ---------------- the engine side ----------------
 
 impl Inner {
-    /// Load every deployment, version and task queue's deployment data (at startup).
+    /// Load every deployment, version and task queue's deployment data (at startup). Rows left
+    /// without their deployment (or version) are dropped.
     pub fn load_deployments(&mut self) -> anyhow::Result<()> {
         for (ns, name, touched_ms, data) in self.store.load_deployments()? {
-            if data.is_empty() {
-                self.deployments.closed_deps.insert((ns, name));
-                continue;
-            }
-            let st = ipb::WorkerDeploymentLocalState::decode(data.as_slice())?;
-            self.deployments.deps.insert(
-                (ns, name),
-                Dep {
-                    st,
-                    versions: HashMap::new(),
-                    touched_ms,
-                },
-            );
+            self.put_dep_row(&ns, &name, Some((touched_ms, data)))?;
         }
         for (ns, dep, build, data) in self.store.load_deployment_versions()? {
-            if data.is_empty() {
-                self.deployments.closed_versions.insert((ns, dep, build));
-                continue;
-            }
-            let v = ipb::VersionLocalState::decode(data.as_slice())?;
-            if drainage_status(&v.drainage_info) == Drain::Draining as i32 {
-                let due = self.drainage_due(&v);
-                self.deployments
-                    .pending_checks
-                    .push((ns.clone(), dep.clone(), build.clone(), due));
-            }
-            if let Some(d) = self.deployments.deps.get_mut(&(ns, dep)) {
-                d.versions.insert(build, v);
-            }
+            self.put_version_row(&ns, &dep, &build, Some(data))?;
         }
         for (ns, tq, t, data) in self.store.load_deployment_tqs()? {
-            self.deployments
-                .tqs
-                .insert((ns, tq, t), TqData::decode(data.as_slice())?);
+            self.put_tq_row(&ns, &tq, t, Some(data))?;
         }
         Ok(())
     }
 
-    fn save_dep(&self, ns: &str, name: &str) -> R<()> {
-        let d = self.deployments.deps.get(&(ns.to_string(), name.to_string()));
-        let closed = self
+    /// Put a saved deployment row in memory (None: there is none).
+    fn put_dep_row(&mut self, ns: &str, name: &str, row: Option<(i64, Vec<u8>)>) -> anyhow::Result<()> {
+        let k = (ns.to_string(), name.to_string());
+        self.deployments.closed_deps.remove(&k);
+        let versions = self.deployments.deps.remove(&k).map(|d| d.versions).unwrap_or_default();
+        let Some((touched_ms, data)) = row else {
+            return Ok(());
+        };
+        if let Some(at) = tombstone_time(&data) {
+            self.deployments.closed_deps.insert(k, at);
+            return Ok(());
+        }
+        let st = ipb::WorkerDeploymentLocalState::decode(data.as_slice())?;
+        self.deployments.deps.insert(
+            k,
+            Dep {
+                st,
+                versions,
+                touched_ms,
+            },
+        );
+        Ok(())
+    }
+
+    fn put_version_row(&mut self, ns: &str, dep: &str, build: &str, row: Option<Vec<u8>>) -> anyhow::Result<()> {
+        let k = (ns.to_string(), dep.to_string(), build.to_string());
+        self.deployments.closed_versions.remove(&k);
+        if let Some(d) = self.dep_mut(ns, dep) {
+            d.versions.remove(build);
+        }
+        let Some(data) = row else { return Ok(()) };
+        if let Some(at) = tombstone_time(&data) {
+            self.deployments.closed_versions.insert(k, at);
+            return Ok(());
+        }
+        let v = ipb::VersionLocalState::decode(data.as_slice())?;
+        if self.dep(ns, dep).is_none() {
+            // An orphan: its deployment is gone.
+            self.deployments.dirty.insert(RowKey::Version(k.0, k.1, k.2));
+            return Ok(());
+        }
+        if drainage_status(&v.drainage_info) == Drain::Draining as i32 {
+            let due = self.drainage_due(&v);
+            self.deployments
+                .pending_checks
+                .push((ns.to_string(), dep.to_string(), build.to_string(), due));
+        }
+        self.dep_mut(ns, dep)
+            .expect("checked")
+            .versions
+            .insert(build.to_string(), v);
+        Ok(())
+    }
+
+    fn put_tq_row(&mut self, ns: &str, tq: &str, t: i32, row: Option<Vec<u8>>) -> anyhow::Result<()> {
+        let k = (ns.to_string(), tq.to_string(), t);
+        self.deployments.tqs.remove(&k);
+        if let Some(data) = row {
+            let mut d = TqData::decode(data.as_slice())?;
+            // Versions whose deployment or version state is gone are orphans.
+            let before = d.clone();
+            d.deployments.retain(|name, dd| {
+                let dep = self.deployments.deps.get(&(ns.to_string(), name.clone()));
+                dd.versions
+                    .retain(|b, _| dep.is_some_and(|x| x.versions.contains_key(b)));
+                !dd.versions.is_empty()
+            });
+            if d != before {
+                self.deployments.dirty.insert(RowKey::Tq(k.0.clone(), k.1.clone(), t));
+            }
+            if !d.deployments.is_empty() {
+                self.deployments.tqs.insert(k.clone(), d);
+            }
+        }
+        self.refresh_routing(ns, tq, t);
+        Ok(())
+    }
+
+    fn save_dep(&mut self, ns: &str, name: &str) -> R<()> {
+        self.deployments
+            .dirty
+            .insert(RowKey::Dep(ns.to_string(), name.to_string()));
+        Ok(())
+    }
+
+    fn save_version(&mut self, ns: &str, name: &str, build: &str) -> R<()> {
+        self.deployments
+            .dirty
+            .insert(RowKey::Version(ns.to_string(), name.to_string(), build.to_string()));
+        Ok(())
+    }
+
+    fn save_tq(&mut self, ns: &str, tq: &str, t: i32) -> R<()> {
+        self.deployments
+            .dirty
+            .insert(RowKey::Tq(ns.to_string(), tq.to_string(), t));
+        self.refresh_routing(ns, tq, t);
+        Ok(())
+    }
+
+    /// Queue the rows the current change touched for the engine's save (from `commit`): one
+    /// transaction for the whole change.
+    pub fn stage_deployments(&mut self) {
+        if self.deployments.dirty.is_empty() {
+            return;
+        }
+        let mut keys: Vec<RowKey> = self.deployments.dirty.drain().collect();
+        // Deterministic order: deployments, versions, then task queues.
+        keys.sort_by_key(|k| match k {
+            RowKey::Dep(..) => 0,
+            RowKey::Version(..) => 1,
+            RowKey::Tq(..) => 2,
+        });
+        let rows: Vec<crate::store::DeploymentWrite> = keys.into_iter().map(|k| self.row_of(k)).collect();
+        self.store.queue_deployment_rows(rows);
+    }
+
+    fn row_of(&self, k: RowKey) -> crate::store::DeploymentWrite {
+        use crate::store::DeploymentWrite as W;
+        let ds = &self.deployments;
+        match k {
+            RowKey::Dep(ns, name) => {
+                let key = (ns.clone(), name.clone());
+                let (touched_ms, data) = match (ds.deps.get(&key), ds.closed_deps.get(&key)) {
+                    (Some(d), _) => (d.touched_ms, Some(d.st.encode_to_vec())),
+                    (None, Some(at)) => (*at, Some(tombstone(*at))),
+                    (None, None) => (0, None),
+                };
+                W::Deployment {
+                    ns,
+                    name,
+                    touched_ms,
+                    data,
+                }
+            }
+            RowKey::Version(ns, dep, build) => {
+                let v = ds
+                    .deps
+                    .get(&(ns.clone(), dep.clone()))
+                    .and_then(|d| d.versions.get(&build));
+                let closed = ds.closed_versions.get(&(ns.clone(), dep.clone(), build.clone()));
+                let data = match (v, closed) {
+                    (Some(v), _) => Some(v.encode_to_vec()),
+                    (None, Some(at)) => Some(tombstone(*at)),
+                    (None, None) => None,
+                };
+                W::Version {
+                    ns,
+                    deployment: dep,
+                    build_id: build,
+                    data,
+                }
+            }
+            RowKey::Tq(ns, tq, t) => {
+                let data = ds.tqs.get(&(ns.clone(), tq.clone(), t)).map(|d| d.encode_to_vec());
+                W::TaskQueue {
+                    ns,
+                    tq,
+                    task_type: t,
+                    data,
+                }
+            }
+        }
+    }
+
+    /// After a failed save: drop the rows it left queued and put those parts of the state back
+    /// as they are saved, so memory never holds a change that isn't on disk. A row that can't be
+    /// read back counts as absent.
+    pub fn restore_unsaved_deployments(&mut self) {
+        use crate::store::DeploymentWrite as W;
+        let rows = self.store.take_pending_deployment_rows();
+        if rows.is_empty() {
+            return;
+        }
+        self.deployments.dirty.clear();
+        let mut errors = Vec::new();
+        let mut note = |r: anyhow::Result<()>| {
+            if let Err(e) = r {
+                errors.push(e);
+            }
+        };
+        for w in &rows {
+            if let W::Deployment { ns, name, .. } = w {
+                let row = self.store.load_deployment(ns, name).unwrap_or_else(|e| {
+                    tracing::error!("reading deployment {name} back: {e:#}");
+                    None
+                });
+                note(self.put_dep_row(ns, name, row));
+                // Its versions come back with it.
+                if self.dep(ns, name).is_some() {
+                    for (n, d, b, data) in self.store.load_deployment_versions().unwrap_or_default() {
+                        if n == *ns && d == *name {
+                            note(self.put_version_row(&n, &d, &b, Some(data)));
+                        }
+                    }
+                }
+            }
+        }
+        for w in &rows {
+            match w {
+                W::Version {
+                    ns,
+                    deployment,
+                    build_id,
+                    ..
+                } => {
+                    let row = self
+                        .store
+                        .load_deployment_version(ns, deployment, build_id)
+                        .unwrap_or_default();
+                    note(self.put_version_row(ns, deployment, build_id, row));
+                }
+                W::TaskQueue { ns, tq, task_type, .. } => {
+                    let row = self.store.load_deployment_tq(ns, tq, *task_type).unwrap_or_default();
+                    note(self.put_tq_row(ns, tq, *task_type, row));
+                }
+                W::Deployment { .. } => {}
+            }
+        }
+        for e in errors {
+            tracing::error!("reloading worker deployments after a failed save: {e:#}");
+        }
+        // Orphans found on the way are removed by the next save.
+    }
+
+    /// Forget tombstones older than their namespace's retention, and poller entries nobody
+    /// polled for 5 minutes (at most once a minute).
+    fn sweep(&mut self, now: i64) {
+        if now - self.deployments.last_sweep_ms < SWEEP_EVERY_MS {
+            return;
+        }
+        self.deployments.last_sweep_ms = now;
+        let retention = |i: &Inner, ns: &str| -> i64 {
+            i.namespaces
+                .get(ns)
+                .and_then(|e| e.desc.config.as_ref())
+                .map(|c| dur_ms(&c.workflow_execution_retention_ttl))
+                .filter(|ms| *ms > 0)
+                .unwrap_or(24 * 3600 * 1000)
+        };
+        let deps: Vec<_> = self
             .deployments
             .closed_deps
-            .contains(&(ns.to_string(), name.to_string()));
-        let r = match d {
-            Some(d) => self
-                .store
-                .save_deployment(ns, name, d.touched_ms, Some(&d.st.encode_to_vec())),
-            None if closed => self.store.save_deployment(ns, name, 0, Some(&[])),
-            None => self.store.save_deployment(ns, name, 0, None),
-        };
-        r.map_err(super::internal)
-    }
-
-    fn save_version(&self, ns: &str, name: &str, build: &str) -> R<()> {
-        let v = self
+            .iter()
+            .filter(|((ns, _), at)| **at + retention(self, ns) < now)
+            .map(|(k, _)| k.clone())
+            .collect();
+        for k in deps {
+            self.deployments.closed_deps.remove(&k);
+            self.deployments.dirty.insert(RowKey::Dep(k.0, k.1));
+        }
+        let versions: Vec<_> = self
             .deployments
-            .deps
-            .get(&(ns.to_string(), name.to_string()))
-            .and_then(|d| d.versions.get(build));
-        let closed = (ns.to_string(), name.to_string(), build.to_string());
-        let data = match v {
-            Some(v) => Some(v.encode_to_vec()),
-            None if self.deployments.closed_versions.contains(&closed) => Some(vec![]),
-            None => None,
-        };
-        self.store
-            .save_deployment_version(ns, name, build, data.as_deref())
-            .map_err(super::internal)
-    }
-
-    fn save_tq(&self, ns: &str, tq: &str, t: i32) -> R<()> {
-        let d = self.deployments.tqs.get(&(ns.to_string(), tq.to_string(), t));
-        self.store
-            .save_deployment_tq(ns, tq, t, d.map(|d| d.encode_to_vec()).as_deref())
-            .map_err(super::internal)
+            .closed_versions
+            .iter()
+            .filter(|((ns, _, _), at)| **at + retention(self, ns) < now)
+            .map(|(k, _)| k.clone())
+            .collect();
+        for k in versions {
+            self.deployments.closed_versions.remove(&k);
+            self.deployments.dirty.insert(RowKey::Version(k.0, k.1, k.2));
+        }
+        let cutoff = now - POLLER_TTL_MS;
+        self.deployments.pollers.retain(|_, p| {
+            p.retain(|_, seen| *seen > cutoff);
+            !p.is_empty()
+        });
     }
 
     /// What an update to a deployment that isn't running gets (Go: from the history service).
@@ -576,7 +814,7 @@ impl Inner {
         if self
             .deployments
             .closed_deps
-            .contains(&(ns.to_string(), name.to_string()))
+            .contains_key(&(ns.to_string(), name.to_string()))
         {
             completed()
         } else {
@@ -605,6 +843,9 @@ impl Inner {
 
     /// A new deployment (Go: the deployment workflow's first run).
     fn new_dep(&mut self, ns: &str, name: &str, request_id: &str, identity: &str, now: i64) {
+        // After a delete, strictly after the old run's last change.
+        let k = (ns.to_string(), name.to_string());
+        let now = now.max(self.deployments.closed_deps.get(&k).map_or(0, |at| at + 1));
         #[allow(deprecated)]
         let st = ipb::WorkerDeploymentLocalState {
             create_time: Some(ts_from_ms(now)),
@@ -641,6 +882,8 @@ impl Inner {
                 )));
             }
             self.new_dep(ns, name, request_id, "", now);
+            // Saved whatever the update that started it does next (Go: update-with-start).
+            self.save_dep(ns, name)?;
         }
         Ok(())
     }
@@ -936,6 +1179,8 @@ impl Inner {
 
     /// Remember a poll from a version on a task queue (Go: the version queue's poller history).
     pub fn note_version_poller(&mut self, ns: &str, tq: &str, t: i32, name: &str, build: &str, identity: &str) {
+        // Go records a poller only when it has an identity
+        // (task_queue_partition_manager.go: `hasIdentity && identity != ""`).
         if identity.is_empty() {
             return;
         }
@@ -992,7 +1237,10 @@ impl Inner {
         }
         let k = (ns.to_string(), name.to_string(), build.to_string());
         self.deployments.scheduled.remove(&k);
-        self.deployments.closed_versions.insert(k);
+        self.deployments.closed_versions.insert(k, now);
+        self.deployments
+            .pollers
+            .retain(|(n, _, _, d, b), _| !(n == ns && d == name && b == build));
         self.touch(ns, name, now);
         self.save_version(ns, name, build)?;
         self.save_dep(ns, name)
@@ -1065,7 +1313,9 @@ impl Inner {
             return Err(failed("deployment has versions, can't be deleted"));
         }
         self.deployments.deps.remove(&(ns.to_string(), name.to_string()));
-        self.deployments.closed_deps.insert((ns.to_string(), name.to_string()));
+        self.deployments
+            .closed_deps
+            .insert((ns.to_string(), name.to_string()), now_ms());
         self.save_dep(ns, name)
     }
 
@@ -1090,13 +1340,14 @@ impl Inner {
         if !token.is_empty() && token != d.st.conflict_token.as_slice() {
             return Err(failed("conflict token mismatch"));
         }
-        let now = now_ms();
+        // A token strictly after the last change's, like the routing changes.
+        let now = now_ms().max(d.touched_ms + 1);
+        self.touch(ns, name, now);
         let d = self.dep_mut(ns, name).expect("exists");
         let prev = std::mem::replace(&mut d.st.manager_identity, manager.to_string());
         d.st.last_modifier_identity = identity.to_string();
         d.st.conflict_token = token_at(now);
         let token = d.st.conflict_token.clone();
-        self.touch(ns, name, now);
         self.save_dep(ns, name)?;
         Ok(wsv1::SetWorkerDeploymentManagerResponse {
             conflict_token: token,
@@ -1541,7 +1792,7 @@ impl Inner {
     ) -> R<Option<dpb::VersionMetadata>> {
         let closed = (ns.to_string(), name.to_string(), build.to_string());
         let exists = self.dep(ns, name).is_some_and(|d| d.versions.contains_key(build));
-        if !exists && self.deployments.closed_versions.contains(&closed) {
+        if !exists && self.deployments.closed_versions.contains_key(&closed) {
             return Err(completed());
         }
         let Some(v) = self.dep_mut(ns, name).and_then(|d| d.versions.get_mut(build)) else {
@@ -1729,10 +1980,49 @@ impl Inner {
         })
     }
 
-    /// Where a task queue (per type) sends new work, from the deployment data it has seen. This
-    /// is what versioned routing reads.
+    /// Where a task queue (per type) sends new work, from the deployment data it has seen: what
+    /// versioned routing reads. `tq` is the task queue family name (a sticky queue's normal
+    /// name; see [`routing_name`]). Cached per queue, recomputed when its data changes.
     pub fn tq_routing(&self, ns: &str, tq: &str, t: i32) -> TqRouting {
-        calc_routing(self.deployments.tqs.get(&(ns.to_string(), tq.to_string(), t))).0
+        self.deployments
+            .routing
+            .get(&(ns.to_string(), tq.to_string(), t))
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    /// What a task queue (per type) knows of a version: its status, revision and whether it is
+    /// deleted (Go: the queue's user data, which decides pinned and draining routing). None when
+    /// the queue isn't in the version.
+    #[allow(dead_code)]
+    pub fn tq_version(
+        &self,
+        ns: &str,
+        tq: &str,
+        t: i32,
+        deployment: &str,
+        build: &str,
+    ) -> Option<&ipb::WorkerDeploymentVersionData> {
+        self.deployments
+            .tqs
+            .get(&(ns.to_string(), tq.to_string(), t))?
+            .deployments
+            .get(deployment)?
+            .versions
+            .get(build)
+    }
+
+    fn refresh_routing(&mut self, ns: &str, tq: &str, t: i32) {
+        let k = (ns.to_string(), tq.to_string(), t);
+        match self.deployments.tqs.get(&k) {
+            Some(d) => {
+                let r = calc_routing(Some(d)).0;
+                self.deployments.routing.insert(k, r);
+            }
+            None => {
+                self.deployments.routing.remove(&k);
+            }
+        }
     }
 
     /// A version's status (for versioned routing).
@@ -1753,8 +2043,10 @@ impl Inner {
         kind: Option<QKind>,
         zero: prost_types::Timestamp,
     ) -> taskqueue::TaskQueueVersioningInfo {
-        let data = kind.and_then(|k| self.deployments.tqs.get(&(ns.to_string(), tq.to_string(), qtype(k))));
-        let (r, has_data) = calc_routing(data);
+        let key = kind.map(|k| (ns.to_string(), tq.to_string(), qtype(k)));
+        let cached = key.as_ref().and_then(|k| self.deployments.routing.get(k));
+        let has_data = cached.is_some();
+        let r = cached.cloned().unwrap_or_default();
         let mut info = taskqueue::TaskQueueVersioningInfo {
             current_version: ext_to_v31(&r.current),
             current_deployment_version: r.current.clone(),
@@ -1871,7 +2163,12 @@ fn json_error(b: &[u8], e: serde_json::Error) -> Status {
 
 /// Run a deployment change under the engine lock, then arm the drainage checks it asked for.
 pub fn run<T>(engine: &Arc<Engine>, f: impl FnOnce(&mut Inner) -> R<T>) -> R<T> {
-    let r = engine.op(f);
+    let r = engine.op(|i| {
+        i.sweep(now_ms());
+        f(i)
+    });
+    // A failed save leaves its rows queued: put the state back as saved.
+    engine.lock().restore_unsaved_deployments();
     arm_checks(engine);
     r
 }
@@ -1926,6 +2223,17 @@ pub fn resume(engine: &Arc<Engine>) {
 }
 
 // ---------------- polls ----------------
+
+/// The name a task queue's deployment data is kept under: its family name (a partition's base
+/// name; a sticky queue's normal name).
+pub fn routing_name(tq: &taskqueue::TaskQueue) -> String {
+    if tq.kind == enums::TaskQueueKind::Sticky as i32 {
+        return tq.normal_name.clone();
+    }
+    super::matching::partition_from_proto(tq, enums::TaskQueueType::Workflow as i32)
+        .map(|p| p.base)
+        .unwrap_or_else(|_| tq.name.clone())
+}
 
 /// The frontend's checks of a poll's deployment options (Go `validateVersioningInfo` for the
 /// options; the build id capability checks belong to the older versioning).
@@ -2002,9 +2310,18 @@ pub async fn register_poll(
         return Ok(());
     };
     let t = qtype(kind);
+    // Go registers the task queue family, whichever partition the poll landed on.
+    let family = routing_name(tq);
+    {
+        let mut g = engine.lock();
+        if !g.needs_registration(ns, &family, t, &name, &build) {
+            g.note_version_poller(ns, &family, t, &name, &build, identity);
+            return Ok(());
+        }
+    }
     let res = run(engine, |i| {
-        i.register_worker(ns, &tq.name, t, &name, &build)?;
-        i.note_version_poller(ns, &tq.name, t, &name, &build, identity);
+        i.register_worker(ns, &family, t, &name, &build)?;
+        i.note_version_poller(ns, &family, t, &name, &build, identity);
         Ok(())
     });
     if let Err(e) = res {
@@ -2121,6 +2438,203 @@ mod tests {
         assert_eq!(err.message(), "workflow execution already completed");
         // Registered task queues aren't registered again.
         assert!(!e.lock().needs_registration("default", "q", wf, "d", "b1"));
+    }
+
+    fn temp_db() -> String {
+        std::env::temp_dir()
+            .join(format!("rustify-deployments-{}", uuid::Uuid::new_v4()))
+            .to_string_lossy()
+            .to_string()
+    }
+
+    const WF: i32 = enums::TaskQueueType::Workflow as i32;
+
+    #[test]
+    fn a_failed_save_leaves_memory_as_saved() {
+        use crate::store::Store;
+        let path = temp_db();
+        let e = Engine::open(Store::open(&path).unwrap()).unwrap();
+        run(&e, |i| i.register_worker("default", "q", WF, "d", "b1")).unwrap();
+        // Make the next write of a task queue row fail, mid-transaction.
+        let other = rusqlite::Connection::open(&path).unwrap();
+        other.execute_batch("DROP TABLE worker_deployment_task_queues").unwrap();
+        let err = run(&e, |i| i.register_worker("default", "q2", WF, "d2", "b1"));
+        assert!(err.is_err());
+        {
+            let i = e.lock();
+            // Nothing of the failed change stays: not the new deployment, not the queue.
+            assert!(i.describe_worker_deployment("default", "d2").is_err());
+            assert!(i.needs_registration("default", "q2", WF, "d2", "b1"));
+            assert!(!i.needs_registration("default", "q", WF, "d", "b1"));
+        }
+        other
+            .execute_batch(
+                "CREATE TABLE worker_deployment_task_queues (namespace TEXT NOT NULL, task_queue TEXT NOT NULL,
+                 task_type INTEGER NOT NULL, data BLOB NOT NULL, PRIMARY KEY (namespace, task_queue, task_type))",
+            )
+            .unwrap();
+        run(&e, |i| i.register_worker("default", "q2", WF, "d2", "b1")).unwrap();
+        drop(e);
+        let e = Engine::open(Store::open(&path).unwrap()).unwrap();
+        let i = e.lock();
+        assert!(i.describe_worker_deployment("default", "d2").is_ok());
+        assert!(!i.needs_registration("default", "q2", WF, "d2", "b1"));
+        // The first queue's row was lost with the table: the version is registered again.
+        assert!(i.needs_registration("default", "q", WF, "d", "b1"));
+    }
+
+    #[test]
+    fn orphan_rows_are_dropped_on_load() {
+        use crate::store::Store;
+        let path = temp_db();
+        {
+            let e = Engine::open(Store::open(&path).unwrap()).unwrap();
+            run(&e, |i| i.register_worker("default", "q", WF, "d", "b1")).unwrap();
+        }
+        // The deployment row is gone (as after a crash between separate writes).
+        let other = rusqlite::Connection::open(&path).unwrap();
+        other.execute_batch("DELETE FROM worker_deployments").unwrap();
+        let e = Engine::open(Store::open(&path).unwrap()).unwrap();
+        assert!(e.lock().needs_registration("default", "q", WF, "d", "b1"));
+        run(&e, |i| i.register_worker("default", "q", WF, "d", "b1")).unwrap();
+        assert!(e.lock().describe_worker_deployment("default", "d").is_ok());
+        let left: i64 = other
+            .query_row("SELECT count(*) FROM worker_deployment_versions", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(left, 1);
+    }
+
+    #[test]
+    fn a_deployment_started_by_a_refused_update_is_saved() {
+        use crate::store::Store;
+        let path = temp_db();
+        {
+            let e = Engine::open(Store::open(&path).unwrap()).unwrap();
+            let err = run(&e, |i| {
+                i.set_worker_deployment_current_version("default", "d", UNVERSIONED, "op", false, b"stale", true)
+            })
+            .unwrap_err();
+            assert_eq!(err.message(), "conflict token mismatch");
+        }
+        let e = Engine::open(Store::open(&path).unwrap()).unwrap();
+        assert!(e.lock().describe_worker_deployment("default", "d").is_ok());
+    }
+
+    #[tokio::test]
+    async fn tokens_never_repeat() {
+        let e = Engine::open(crate::store::Store::open(":memory:").unwrap()).unwrap();
+        run(&e, |i| {
+            i.create_worker_deployment("default", "d", "op", "r").map(|_| ())
+        })
+        .unwrap();
+        let mut seen = HashSet::new();
+        for n in 0..20 {
+            let (_, t1) = run(&e, |i| {
+                let b = if n % 2 == 0 { "d.b" } else { UNVERSIONED };
+                i.set_worker_deployment_current_version("default", "d", b, "op", true, &[], true)
+            })
+            .unwrap();
+            let manager = if n % 2 == 0 { "op" } else { "" };
+            let t2 = run(&e, |i| {
+                i.set_worker_deployment_manager("default", "d", "op", manager, &[])
+            })
+            .unwrap()
+            .conflict_token;
+            assert!(seen.insert(t1));
+            assert!(seen.insert(t2));
+        }
+    }
+
+    #[test]
+    fn tombstones_expire_after_retention() {
+        let e = Engine::open(crate::store::Store::open(":memory:").unwrap()).unwrap();
+        run(&e, |i| {
+            i.create_worker_deployment("default", "d", "op", "r")?;
+            i.delete_worker_deployment("default", "d")
+        })
+        .unwrap();
+        let manager = |e: &Arc<Engine>| {
+            run(e, |i| i.set_worker_deployment_manager("default", "d", "x", "x", &[]))
+                .unwrap_err()
+                .message()
+                .to_string()
+        };
+        assert_eq!(manager(&e), "workflow execution already completed");
+        {
+            let mut i = e.lock();
+            let at = i.deployments.closed_deps.values_mut().next().unwrap();
+            *at -= 400 * 24 * 3600 * 1000;
+            i.deployments.last_sweep_ms = 0;
+        }
+        assert_eq!(
+            manager(&e),
+            "workflow not found for ID: temporal-sys-worker-deployment:d"
+        );
+    }
+
+    #[test]
+    fn poller_entries_go_with_the_version() {
+        let e = Engine::open(crate::store::Store::open(":memory:").unwrap()).unwrap();
+        run(&e, |i| {
+            i.register_worker("default", "q", WF, "d", "b1")?;
+            // Like Go, a poller without an identity isn't recorded.
+            i.note_version_poller("default", "q", WF, "d", "b1", "");
+            Ok(())
+        })
+        .unwrap();
+        assert!(e.lock().deployments.pollers.is_empty());
+        run(&e, |i| {
+            i.note_version_poller("default", "q", WF, "d", "b1", "w");
+            Ok(())
+        })
+        .unwrap();
+        let err = run(&e, |i| {
+            i.delete_worker_deployment_version("default", "d.b1", false, "op")
+        })
+        .unwrap_err();
+        assert!(err.message().contains("has active pollers"), "{}", err.message());
+        {
+            let mut i = e.lock();
+            for p in i.deployments.pollers.values_mut() {
+                for seen in p.values_mut() {
+                    *seen -= 10 * 60_000;
+                }
+            }
+        }
+        run(&e, |i| {
+            i.delete_worker_deployment_version("default", "d.b1", false, "op")
+        })
+        .unwrap();
+        assert!(e.lock().deployments.pollers.is_empty());
+    }
+
+    #[test]
+    fn routing_names_are_family_names() {
+        let tq = |name: &str, kind: enums::TaskQueueKind, normal: &str| taskqueue::TaskQueue {
+            name: name.into(),
+            kind: kind as i32,
+            normal_name: normal.into(),
+        };
+        assert_eq!(routing_name(&tq("q", enums::TaskQueueKind::Normal, "")), "q");
+        assert_eq!(routing_name(&tq("/_sys/q/2", enums::TaskQueueKind::Normal, "")), "q");
+        assert_eq!(routing_name(&tq("sticky-1", enums::TaskQueueKind::Sticky, "q")), "q");
+    }
+
+    #[test]
+    fn task_queue_view_of_a_version() {
+        let e = Engine::open(crate::store::Store::open(":memory:").unwrap()).unwrap();
+        run(&e, |i| {
+            i.register_worker("default", "q", WF, "d", "b1")?;
+            i.set_worker_deployment_current_version("default", "d", "d.b1", "op", false, &[], false)
+                .map(|_| ())
+        })
+        .unwrap();
+        let i = e.lock();
+        let v = i.tq_version("default", "q", WF, "d", "b1").unwrap();
+        assert_eq!(v.status, VStatus::Current as i32);
+        assert!(i.tq_version("default", "q", WF, "d", "b2").is_none());
+        assert_eq!(i.tq_routing("default", "q", WF).current, Some(ext("d", "b1")));
+        assert_eq!(i.tq_routing("default", "q", WF).current_revision, 1);
     }
 
     #[test]
