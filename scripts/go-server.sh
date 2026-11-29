@@ -8,7 +8,19 @@
 # Start it with: OUT_DIR/temporal-server --config-file OUT_DIR/go-server.yaml --allow-no-auth start
 set -euo pipefail
 OUT="$1"
-TEMPORAL_SRC="${2:-$(cd "$(dirname "$0")/../../temporal" && pwd)}"
+# Default: ../temporal next to the main checkout (also from a git worktree, whose main checkout is
+# the parent of the common .git directory), else ../temporal next to this checkout.
+default_src() {
+  local here common
+  here="$(cd "$(dirname "$0")/.." && pwd)"
+  common="$(git -C "$here" rev-parse --path-format=absolute --git-common-dir 2>/dev/null || true)"
+  if [ -n "$common" ] && [ -d "$(dirname "$common")/../temporal" ]; then
+    (cd "$(dirname "$common")/../temporal" && pwd)
+  else
+    (cd "$here/../temporal" && pwd)
+  fi
+}
+TEMPORAL_SRC="${2:-$(default_src)}"
 mkdir -p "$OUT/go"
 (cd "$TEMPORAL_SRC" && go build -o "$OUT/temporal-server" ./cmd/server)
 PORT_PREFIX="${PORT_PREFIX:-1}" OUT="$OUT" TEMPORAL_SRC="$TEMPORAL_SRC" perl -pe '
