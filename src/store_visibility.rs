@@ -73,17 +73,14 @@ const UPSERT: &str = "INSERT INTO executions_visibility (namespace, run_id, work
      execution_duration, state_transition_count, parent_workflow_id, parent_run_id, root_workflow_id, root_run_id, \
      search_attributes, memo)
      VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)
-     ON CONFLICT(namespace, run_id) DO UPDATE SET workflow_id = excluded.workflow_id,
-        workflow_type_name = excluded.workflow_type_name, task_queue = excluded.task_queue,
-        status = excluded.status, start_time = excluded.start_time,
-        execution_time = excluded.execution_time, close_time = excluded.close_time,
+     ON CONFLICT(namespace, run_id) DO UPDATE SET status = excluded.status, close_time = excluded.close_time,
         history_length = excluded.history_length, history_size_bytes = excluded.history_size_bytes,
         execution_duration = excluded.execution_duration,
         state_transition_count = excluded.state_transition_count,
-        parent_workflow_id = excluded.parent_workflow_id, parent_run_id = excluded.parent_run_id,
-        root_workflow_id = excluded.root_workflow_id, root_run_id = excluded.root_run_id,
         search_attributes = excluded.search_attributes, memo = excluded.memo
      RETURNING rowid";
+// Only what can change after a run starts is updated, so the indexes on the other columns are
+// left alone (a search attribute change touches no index).
 
 const TEXT_INSERT: &str = "INSERT INTO executions_visibility_fts_text (rowid, Text01, Text02, Text03)
      SELECT rowid, JSON_EXTRACT(search_attributes, '$.Text01'), JSON_EXTRACT(search_attributes, '$.Text02'),
@@ -125,13 +122,14 @@ pub fn create(conn: &Connection) -> Result<()> {
             tokenize=\"unicode61 remove_diacritics 2\"
          );",
     );
-    // The listing order, and the columns most queries filter on, as the Go SQLite schema has them.
+    // The listing order, and the columns most queries filter on (the Go SQLite schema indexes
+    // them too). Kept to (namespace, column) so closing a run doesn't rewrite them all.
     sql.push_str(&format!(
         "CREATE INDEX IF NOT EXISTS executions_visibility_default ON executions_visibility (namespace, {order});"
     ));
     for col in ["workflow_id", "workflow_type_name", "status", "task_queue"] {
         sql.push_str(&format!(
-            "CREATE INDEX IF NOT EXISTS executions_visibility_by_{col} ON executions_visibility (namespace, {col}, {order});"
+            "CREATE INDEX IF NOT EXISTS executions_visibility_by_{col} ON executions_visibility (namespace, {col});"
         ));
     }
     conn.execute_batch(&sql)?;
