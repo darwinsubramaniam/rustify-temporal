@@ -80,7 +80,7 @@ NOTES = {
     "CountWorkers": "Same query language as ListWorkers.",
     "DescribeWorker": "By worker instance key.",
     "ListTaskQueuePartitions": "The Go server's 4 partitions per queue, all owned by this server.",
-    "ListWorkflowExecutions": "The Go SQL visibility query language, matching the Go server (383-step check): system and custom search attributes, AND/OR/NOT, =, !=, <, >, BETWEEN, IN, STARTS_WITH, IS NULL, NOW() arithmetic, Text and KeywordList matching, the same parser errors; ORDER BY refused as by the SQL store. Paged newest first.",
+    "ListWorkflowExecutions": "The Go SQL visibility query language, matching the Go server (408-step check): system and custom search attributes, AND/OR/NOT, =, !=, <, >, BETWEEN, IN, STARTS_WITH, IS NULL, NOW() arithmetic, Text and KeywordList matching, the same parser errors; ORDER BY refused as by the SQL store. Paged newest first.",
     "CountWorkflowExecutions": "Same queries as List, plus GROUP BY ExecutionStatus.",
     "ScanWorkflowExecutions": "Same as List, as on the Go server.",
     "ListOpenWorkflowExecutions": "Start time, workflow id and type filters, translated to a query like the Go server does.",
@@ -168,7 +168,7 @@ p("history paging, delete, update-with-start, options, pause, reset), schedules"
 p("(`e2e/schedule_parity.py`, 224 steps: specs, triggers, backfills, overlap policies, pause,")
 p("remaining actions, results, list), workers and task queues")
 p("(`e2e/task_queue_parity.py`, 264 steps: DescribeTaskQueue, pollers, stats, config, worker registry,")
-p("shutdown) and visibility (`e2e/visibility_parity.py`, 383 steps: queries, errors, custom search")
+p("shutdown) and visibility (`e2e/visibility_parity.py`, 408 steps: queries, errors, custom search")
 p("attributes, paging, the older list APIs), all identical. Deprecated")
 p("namespaces refuse new workflows, deleted ones refuse everything but describe and list.\n")
 p("Everything a worker needs to run workflows (start, workflow and activity tasks, timers, signals,")

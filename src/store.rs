@@ -10,13 +10,18 @@ use crate::util::{history, workflow_pb};
 
 #[path = "store_visibility.rs"]
 mod visibility;
-pub use visibility::{PageToken, VisRow};
+pub use visibility::{
+    PageToken, VisReader, VisRow, count as visibility_count, count_groups as visibility_count_groups,
+    page as visibility_page,
+};
 
 pub struct Store {
     conn: Connection,
     /// Schedule rows to write (None: delete) with the next save, in the same transaction as the
     /// runs the schedules started.
     pending_schedules: std::collections::HashMap<(String, String), Option<Vec<u8>>>,
+    /// The database file (`:memory:` for an in-memory one).
+    path: String,
     /// What was last written for each open run's visibility record, so unchanged records
     /// aren't rewritten.
     vis_seen: std::collections::HashMap<(String, String), visibility::Seen>,
@@ -64,7 +69,7 @@ impl Store {
                 info          BLOB NOT NULL,
                 PRIMARY KEY (namespace, run_id)
              );
-             CREATE INDEX IF NOT EXISTS executions_by_start ON executions(namespace, start_ms DESC);
+             DROP INDEX IF EXISTS executions_by_start;
              CREATE INDEX IF NOT EXISTS executions_by_status ON executions(status);
              CREATE TABLE IF NOT EXISTS events (
                 namespace TEXT NOT NULL,
@@ -101,6 +106,7 @@ impl Store {
         Ok(Store {
             conn,
             pending_schedules: Default::default(),
+            path: path.to_string(),
             vis_seen: Default::default(),
             vis_staged: Vec::new(),
         })

@@ -3,7 +3,8 @@
 //!
 //! Reusable by anything that selects runs with a query (list, count, batch operations):
 //! [`compile`] a query for a namespace, then hand the [`Compiled`] condition to
-//! [`crate::store::Store::visibility_page`] or [`crate::store::Store::visibility_count`].
+//! [`crate::store::visibility_page`] or [`crate::store::visibility_count`] — or use
+//! `Engine::select_runs`, which does both without holding the engine lock.
 
 pub mod convert;
 pub mod parse;
@@ -13,11 +14,50 @@ pub use convert::Compiled;
 use crate::engine::sadefs::Aliases;
 use crate::util::{R, invalid};
 
-/// Stack for compiling a query.
-const COMPILE_STACK_BYTES: usize = 64 << 20;
+/// Stack of the compile thread. The Go limits (200 nested levels, a tree 1000 deep) bound the
+/// recursion; the deepest legal queries need 4 to 8 MB in a debug build (less in release), so
+/// this leaves a wide margin. Only the pages touched are committed.
+const COMPILE_STACK_BYTES: usize = 32 << 20;
 
 /// The longest query accepted.
 pub const MAX_QUERY_BYTES: usize = 1 << 20;
+
+type Job = Box<dyn FnOnce() + Send>;
+
+/// One long-lived thread compiles every query, so the deep recursion a query may need never runs
+/// on a caller's (gRPC handler's) stack and no thread is created per query.
+fn on_compile_thread<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> R<T> {
+    use std::sync::mpsc;
+    use std::sync::{Mutex, OnceLock};
+    static JOBS: OnceLock<Mutex<mpsc::Sender<Job>>> = OnceLock::new();
+    let jobs = JOBS.get_or_init(|| {
+        let (tx, rx) = mpsc::channel::<Job>();
+        let spawned = std::thread::Builder::new()
+            .name("vquery".into())
+            .stack_size(COMPILE_STACK_BYTES)
+            .spawn(move || {
+                for job in rx {
+                    // A panicking job only loses its own answer.
+                    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(job));
+                }
+            });
+        if let Err(e) = spawned {
+            tracing::error!("can't start the query compile thread: {e}");
+        }
+        Mutex::new(tx)
+    });
+    let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+    let job: Job = Box::new(move || {
+        let _ = reply_tx.send(f());
+    });
+    jobs.lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .send(job)
+        .map_err(|_| tonic::Status::unavailable("the query compile thread isn't running"))?;
+    reply_rx
+        .recv()
+        .map_err(|_| tonic::Status::internal("compiling the query failed"))
+}
 
 /// Compile a visibility query. `now_ns` is the time NOW() stands for (Unix nanoseconds).
 /// Errors are the Go server's `InvalidArgument("invalid query: ...")`.
@@ -30,18 +70,9 @@ pub fn compile(query: &str, aliases: &Aliases, now_ns: i128) -> R<Compiled> {
             query.len()
         )));
     }
-    // Parsing and checking recurse once per nesting level and tree level; the Go limits (200
-    // and 1000) bound that, and a thread of its own gives it room whatever the caller's stack.
-    let c = std::thread::scope(|scope| {
-        std::thread::Builder::new()
-            .name("vquery".into())
-            .stack_size(COMPILE_STACK_BYTES)
-            .spawn_scoped(scope, || compile_inner(query, aliases, now_ns))
-            .map_err(|e| tonic::Status::unavailable(format!("unable to compile the query: {e}")))?
-            .join()
-            .map_err(|_| tonic::Status::internal("compiling the query failed"))
-    })?
-    .map_err(|e| invalid(format!("invalid query: {e}")))?;
+    let (q, a) = (query.to_string(), aliases.clone());
+    let c = on_compile_thread(move || compile_inner(&q, &a, now_ns))?
+        .map_err(|e| invalid(format!("invalid query: {e}")))?;
     // The SQL store refuses ORDER BY once the rest of the query is known to be valid.
     if c.has_order_by {
         return Err(invalid(format!(
@@ -132,7 +163,8 @@ mod tests {
     fn compiles_filters() {
         assert_eq!(
             ok(""),
-            "JSON_EXTRACT(search_attributes, '$.TemporalNamespaceDivision') is null"
+            "(search_attributes is null or instr(search_attributes, '\"TemporalNamespaceDivision\"') = 0 \
+             or JSON_EXTRACT(search_attributes, '$.TemporalNamespaceDivision') is null)"
         );
         assert!(ok("ExecutionStatus = 'Running'").ends_with("(status = 1)"));
         assert!(ok("WorkflowId STARTS_WITH 'a_b'").contains("workflow_id like 'a!_b%' escape '!'"));

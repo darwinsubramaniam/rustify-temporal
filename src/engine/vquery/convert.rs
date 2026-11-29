@@ -166,7 +166,13 @@ impl Converter<'_> {
         out.has_order_by = !sel.order_by.is_empty();
         let mut parts = Vec::new();
         if !self.seen_division {
-            parts.push(format!("{} is null", sadefs::column_sql(sadefs::NAMESPACE_DIVISION)));
+            // `TemporalNamespaceDivision IS NULL`, without parsing the JSON of runs that don't
+            // mention it.
+            parts.push(format!(
+                "(search_attributes is null or instr(search_attributes, '\"{0}\"') = 0 or {1} is null)",
+                sadefs::NAMESPACE_DIVISION,
+                sadefs::column_sql(sadefs::NAMESPACE_DIVISION)
+            ));
         }
         if let Some(u) = user {
             parts.push(format!("({u})"));
@@ -530,6 +536,8 @@ fn parse_value(s: &str) -> Option<V> {
     if s.bytes()
         .all(|c| c.is_ascii_digit() || matches!(c, b'.' | b'e' | b'E' | b'+' | b'-'))
         && let Ok(f) = s.parse::<f64>()
+        // Go's ParseFloat refuses values out of range (Rust gives infinity).
+        && f.is_finite()
     {
         return Some(V::Float(f));
     }

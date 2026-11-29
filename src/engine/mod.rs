@@ -64,6 +64,8 @@ pub struct Execution {
     pub batch_gen: u64,
     /// The next event starts a new batch (after a workflow task started event).
     pub new_batch: bool,
+    /// Something its visibility record shows may have changed since the record was built.
+    pub vis_dirty: bool,
 }
 
 impl Execution {
@@ -78,6 +80,7 @@ impl Execution {
             updates,
             batch_gen: 0,
             new_batch: false,
+            vis_dirty: true,
         }
     }
     pub fn key(&self) -> Key {
@@ -254,16 +257,21 @@ pub struct Inner {
     pub schedule_notify: Arc<Notify>,
     /// Task queue configuration, the worker registry and DescribeTaskQueue caches.
     pub tq: matching::TqState,
+    /// Custom search attribute aliases per namespace (see [`listing`]).
+    pub alias_cache: std::cell::RefCell<HashMap<String, listing::CachedAliases>>,
 }
 
 pub struct Engine {
     inner: Mutex<Inner>,
     pub timer_notify: Arc<Notify>,
+    /// A read-only connection for visibility reads, so they don't hold the lock.
+    pub vis_reader: Option<crate::store::VisReader>,
 }
 
 impl Engine {
     pub fn open(store: Store) -> anyhow::Result<Arc<Engine>> {
         let timer_notify = Arc::new(Notify::new());
+        let vis_reader = store.visibility_reader();
         let mut inner = Inner {
             store,
             namespaces: HashMap::new(),
@@ -280,12 +288,14 @@ impl Engine {
             schedules: HashMap::new(),
             schedule_notify: Arc::new(Notify::new()),
             tq: Default::default(),
+            alias_cache: Default::default(),
         };
         inner.recover()?;
         inner.load_task_queue_configs()?;
         Ok(Arc::new(Engine {
             inner: Mutex::new(inner),
             timer_notify,
+            vis_reader,
         }))
     }
 
@@ -628,7 +638,8 @@ impl Inner {
                 SaveItem {
                     state: &ex.s,
                     new_events: &ex.events[*saved..],
-                    info: visibility::exec_info(ex),
+                    // Not read any more: visibility records replaced it.
+                    info: Default::default(),
                     is_current: *is_current,
                 }
             })

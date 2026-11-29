@@ -24,7 +24,7 @@ history paging, delete, update-with-start, options, pause, reset), schedules
 (`e2e/schedule_parity.py`, 224 steps: specs, triggers, backfills, overlap policies, pause,
 remaining actions, results, list), workers and task queues
 (`e2e/task_queue_parity.py`, 264 steps: DescribeTaskQueue, pollers, stats, config, worker registry,
-shutdown) and visibility (`e2e/visibility_parity.py`, 383 steps: queries, errors, custom search
+shutdown) and visibility (`e2e/visibility_parity.py`, 408 steps: queries, errors, custom search
 attributes, paging, the older list APIs), all identical. Deprecated
 namespaces refuse new workflows, deleted ones refuse everything but describe and list.
 
@@ -202,7 +202,7 @@ queries, updates, children, continue-as-new, retries, cancel, terminate, history
 | `ListArchivedWorkflowExecutions` | 🟡 Partial | Answers like a Go server whose namespaces have visibility archival off (archival isn't supported). |
 | `ListClosedWorkflowExecutions` | ✅ Yes | Close time, workflow id, type and status filters, translated to a query like the Go server does. |
 | `ListOpenWorkflowExecutions` | ✅ Yes | Start time, workflow id and type filters, translated to a query like the Go server does. |
-| `ListWorkflowExecutions` | ✅ Yes | The Go SQL visibility query language, matching the Go server (383-step check): system and custom search attributes, AND/OR/NOT, =, !=, <, >, BETWEEN, IN, STARTS_WITH, IS NULL, NOW() arithmetic, Text and KeywordList matching, the same parser errors; ORDER BY refused as by the SQL store. Paged newest first. |
+| `ListWorkflowExecutions` | ✅ Yes | The Go SQL visibility query language, matching the Go server (408-step check): system and custom search attributes, AND/OR/NOT, =, !=, <, >, BETWEEN, IN, STARTS_WITH, IS NULL, NOW() arithmetic, Text and KeywordList matching, the same parser errors; ORDER BY refused as by the SQL store. Paged newest first. |
 | `ScanWorkflowExecutions` | ✅ Yes | Same as List, as on the Go server. |
 
 ### Server and cluster info (2/2)

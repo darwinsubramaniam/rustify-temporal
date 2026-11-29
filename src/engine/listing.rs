@@ -6,7 +6,7 @@ use prost::Message;
 use serde_json::{Map, Value};
 
 use super::sadefs::{self, Aliases};
-use super::vquery::{self, Compiled};
+use super::vquery;
 use super::*;
 use crate::store::{PageToken, VisRow};
 
@@ -131,10 +131,10 @@ fn valid_value(p: &common::Payload, t: enums::IndexedValueType) -> bool {
 
 /// Record the worker's build id in the `BuildIds` search attribute when a workflow task
 /// completes, as the Go server does for unversioned workers (`unversioned`, then
-/// `unversioned:<build id>` for each build id seen).
-pub fn track_build_ids(s: &mut crate::state::ExecState, stamp: Option<&common::WorkerVersionStamp>) {
+/// `unversioned:<build id>` for each build id seen). Says whether it changed anything.
+pub fn track_build_ids(s: &mut crate::state::ExecState, stamp: Option<&common::WorkerVersionStamp>) -> bool {
     if stamp.is_some_and(|st| st.use_versioning) {
-        return; // worker versioning isn't supported
+        return false; // worker versioning isn't supported
     }
     let existing: Vec<String> = s
         .search_attributes
@@ -159,7 +159,7 @@ pub fn track_build_ids(s: &mut crate::state::ExecState, stamp: Option<&common::W
         values.push(build);
     }
     if values == existing {
-        return;
+        return false;
     }
     // Oldest build ids go first when the value outgrows the size limit (the sentinel stays).
     loop {
@@ -170,17 +170,48 @@ pub fn track_build_ids(s: &mut crate::state::ExecState, stamp: Option<&common::W
                 .get_or_insert_with(Default::default)
                 .indexed_fields
                 .insert("BuildIds".to_string(), p);
-            return;
+            return true;
         }
         values.remove(1);
     }
 }
 
+/// Why search attributes were refused: an alias the namespace doesn't map (reported as is by
+/// every caller), or a value the validator refuses (which commands report with context).
+pub enum SaError {
+    Unmapped(String),
+    Invalid(String),
+}
+
+impl SaError {
+    pub fn message(self) -> String {
+        match self {
+            SaError::Unmapped(m) | SaError::Invalid(m) => m,
+        }
+    }
+}
+
+/// Aliases of a namespace, with the alias map they were built from.
+pub struct CachedAliases {
+    source: HashMap<String, String>,
+    aliases: Arc<Aliases>,
+}
+
+/// The root of a run's chain of runs: its parent's root for a child (kept in the parent info
+/// since roots are recorded at child start), the run itself for a top-level run.
+pub fn root_of(s: &crate::state::ExecState) -> (String, String) {
+    match &s.parent {
+        Some(p) if !p.root_workflow_id.is_empty() => (p.root_workflow_id.clone(), p.root_run_id.clone()),
+        Some(p) => (p.workflow_id.clone(), p.run_id.clone()),
+        None => (s.workflow_id.clone(), s.run_id.clone()),
+    }
+}
+
 impl Inner {
-    /// Check the search attributes of a new run the way the Go frontend does: aliases must be
-    /// mapped in the namespace, system attributes can't be set, values must match their type,
-    /// and the Go size limits apply.
-    pub fn validate_search_attributes(&self, ns: &str, sa: Option<&common::SearchAttributes>) -> R<()> {
+    /// Check search attributes the way the Go server does: aliases must be mapped in the
+    /// namespace, system attributes can't be set, values must match their type, and the Go size
+    /// limits apply.
+    pub fn check_search_attributes(&self, ns: &str, sa: Option<&common::SearchAttributes>) -> Result<(), SaError> {
         let Some(sa) = sa.filter(|s| !s.indexed_fields.is_empty()) else {
             return Ok(());
         };
@@ -189,7 +220,7 @@ impl Inner {
         for (name, p) in &sa.indexed_fields {
             let field = if sadefs::is_mappable(name) {
                 aliases.alias_to_field.get(name).cloned().ok_or_else(|| {
-                    invalid(format!(
+                    SaError::Unmapped(format!(
                         "Namespace {ns} has no mapping defined for search attribute {name}"
                     ))
                 })?
@@ -198,11 +229,12 @@ impl Inner {
             };
             fields.push((name, field, p));
         }
+        let invalid = |m: String| Err(SaError::Invalid(m));
         if fields.len() > 100 {
-            return Err(invalid(format!(
+            return invalid(format!(
                 "number of search attributes {} exceeds limit 100",
                 fields.len()
-            )));
+            ));
         }
         const WHITELIST: &[&str] = &[
             "TemporalChangeVersion",
@@ -219,56 +251,141 @@ impl Inner {
         ];
         for (alias, field, p) in &fields {
             if sadefs::is_system(field) || (sadefs::is_predefined(field) && !WHITELIST.contains(&field.as_str())) {
-                return Err(invalid(format!("{field} attribute can't be set in SearchAttributes")));
+                return invalid(format!("{field} attribute can't be set in SearchAttributes"));
             }
             let Some(t) = sadefs::field_type(field) else {
-                return Err(invalid(format!("search attribute {alias} is not defined")));
+                return invalid(format!("search attribute {alias} is not defined"));
             };
             if !valid_value(p, t) {
                 let shown = serde_json::from_slice::<Value>(&p.data)
                     .map(|v| go_v_json(&v))
                     .unwrap_or_else(|_| format!("value from <{p:?}>"));
-                return Err(invalid(format!(
+                return invalid(format!(
                     "invalid value for search attribute {alias} of type {}: {shown}",
                     sadefs::type_name(t)
-                )));
+                ));
             }
         }
         for (alias, _, p) in &fields {
             if p.data.len() > 2 * 1024 {
-                return Err(invalid(format!(
+                return invalid(format!(
                     "search attribute {alias} value size {} exceeds size limit {}",
                     p.data.len(),
                     2 * 1024
-                )));
+                ));
             }
         }
         let total = sa.encoded_len();
         if total > 40 * 1024 {
-            return Err(invalid(format!(
+            return invalid(format!(
                 "total size of search attributes {total} exceeds size limit {}",
                 40 * 1024
-            )));
+            ));
         }
         Ok(())
     }
 
-    /// A namespace's custom search attribute aliases.
-    pub fn ns_aliases(&self, ns: &str) -> Aliases {
-        self.namespaces
+    /// [`Inner::check_search_attributes`] for requests: refusals are InvalidArgument.
+    pub fn validate_search_attributes(&self, ns: &str, sa: Option<&common::SearchAttributes>) -> R<()> {
+        self.check_search_attributes(ns, sa).map_err(|e| invalid(e.message()))
+    }
+
+    /// The search attributes of a workflow task's commands, checked as the Go server's command
+    /// handler does; the first refusal fails the task with `BadSearchAttributes`.
+    pub fn check_command_search_attributes(&self, ex: &Execution, cmds: &[command::Command]) -> Option<String> {
+        use command::command::Attributes as C;
+        for c in cmds {
+            let res = match &c.attributes {
+                Some(C::UpsertWorkflowSearchAttributesCommandAttributes(a)) => match &a.search_attributes {
+                    None => Err(SaError::Invalid(
+                        "SearchAttributes is not set on UpsertWorkflowSearchAttributesCommand.".into(),
+                    )),
+                    Some(sa) if sa.indexed_fields.is_empty() => Err(SaError::Invalid(
+                        "IndexedFields is not set on UpsertWorkflowSearchAttributesCommand.".into(),
+                    )),
+                    Some(sa) => self.check_search_attributes(&ex.s.namespace, Some(sa)),
+                },
+                Some(C::ContinueAsNewWorkflowExecutionCommandAttributes(a)) => {
+                    self.check_search_attributes(&ex.s.namespace, a.search_attributes.as_ref()).map_err(|e| match e {
+                        SaError::Invalid(m) => {
+                            let wtype = a
+                                .workflow_type
+                                .as_ref()
+                                .map(|t| t.name.clone())
+                                .filter(|n| !n.is_empty())
+                                .unwrap_or_else(|| ex.s.workflow_type.clone());
+                            let tq = a
+                                .task_queue
+                                .as_ref()
+                                .map(|t| t.name.clone())
+                                .filter(|n| !n.is_empty())
+                                .unwrap_or_else(|| ex.s.task_queue.clone());
+                            SaError::Invalid(format!(
+                                "invalid SearchAttributes on ContinueAsNewWorkflowExecutionCommand: {m}. WorkflowType={wtype} TaskQueue=name:\"{tq}\" kind:TASK_QUEUE_KIND_NORMAL"
+                            ))
+                        }
+                        other => other,
+                    })
+                }
+                Some(C::StartChildWorkflowExecutionCommandAttributes(a)) => {
+                    let target = if a.namespace.is_empty() { &ex.s.namespace } else { &a.namespace };
+                    self.check_search_attributes(target, a.search_attributes.as_ref()).map_err(|e| match e {
+                        SaError::Invalid(m) => SaError::Invalid(format!(
+                            "invalid SearchAttributes on StartChildWorkflowCommand: {m}. WorkflowId={} WorkflowType={} Namespace={}",
+                            a.workflow_id,
+                            a.workflow_type.as_ref().map(|t| t.name.as_str()).unwrap_or(""),
+                            a.namespace
+                        )),
+                        other => other,
+                    })
+                }
+                None if c.command_type == enums::CommandType::UpsertWorkflowSearchAttributes as i32 => {
+                    Err(SaError::Invalid(
+                        "UpsertWorkflowSearchAttributesCommandAttributes is not set on UpsertWorkflowSearchAttributesCommand."
+                            .into(),
+                    ))
+                }
+                _ => Ok(()),
+            };
+            if let Err(e) = res {
+                return Some(e.message());
+            }
+        }
+        None
+    }
+
+    /// A namespace's custom search attribute aliases (cached until the namespace's aliases change).
+    pub fn ns_aliases(&self, ns: &str) -> Arc<Aliases> {
+        let source = self
+            .namespaces
             .get(ns)
             .and_then(|n| n.desc.config.as_ref())
-            .map(|c| Aliases::new(&c.custom_search_attribute_aliases))
-            .unwrap_or_default()
+            .map(|c| &c.custom_search_attribute_aliases);
+        let Some(source) = source.filter(|s| !s.is_empty()) else {
+            return Arc::default();
+        };
+        let mut cache = self.alias_cache.borrow_mut();
+        if let Some(c) = cache.get(ns).filter(|c| &c.source == source) {
+            return c.aliases.clone();
+        }
+        let aliases = Arc::new(Aliases::new(source));
+        cache.insert(
+            ns.to_string(),
+            CachedAliases {
+                source: source.clone(),
+                aliases: aliases.clone(),
+            },
+        );
+        aliases
     }
 
     /// The visibility record of a run.
-    fn vis_row(&self, ex: &Execution) -> VisRow {
-        let s = &ex.s;
+    fn vis_row(&self, s: &crate::state::ExecState) -> VisRow {
         let exec_ms = s.execution_ms.max(s.start_ms);
         let closed = !s.is_open();
         let (root_workflow_id, root_run_id) = match &s.parent {
-            Some(p) => {
+            // Saved before roots were kept in the parent info: the parent's record knows it.
+            Some(p) if p.root_workflow_id.is_empty() => {
                 let ns = if p.namespace.is_empty() {
                     &s.namespace
                 } else {
@@ -276,10 +393,10 @@ impl Inner {
                 };
                 match self.store.visibility_root(ns, &p.run_id) {
                     Ok(Some(root)) => root,
-                    _ => (p.workflow_id.clone(), p.run_id.clone()),
+                    _ => root_of(s),
                 }
             }
-            None => (s.workflow_id.clone(), s.run_id.clone()),
+            _ => root_of(s),
         };
         VisRow {
             namespace: s.namespace.clone(),
@@ -304,125 +421,153 @@ impl Inner {
         }
     }
 
-    /// The visibility records of runs.
-    fn vis_rows<'a>(&self, keys: impl IntoIterator<Item = &'a Key>) -> Vec<VisRow> {
-        keys.into_iter()
-            .filter_map(|k| self.execs.get(k))
-            .map(|ex| self.vis_row(ex))
-            .collect()
-    }
-
-    /// Have the visibility records of runs about to be saved written in the same transaction.
+    /// Have the visibility records of runs about to be saved, where something they show may
+    /// have changed, written in the same transaction.
     pub fn stage_visibility<'a>(&mut self, keys: impl IntoIterator<Item = &'a Key>) {
-        let rows = self.vis_rows(keys);
+        let mut rows = Vec::new();
+        let mut built = Vec::new();
+        for k in keys {
+            if let Some(ex) = self.execs.get(k).filter(|ex| ex.vis_dirty) {
+                rows.push(self.vis_row(&ex.s));
+                built.push(k.clone());
+            }
+        }
+        for k in built {
+            if let Some(ex) = self.execs.get_mut(&k) {
+                ex.vis_dirty = false;
+            }
+        }
         self.store.stage_visibility(rows);
     }
 
-    /// Write the visibility records of runs now.
-    pub fn record_visibility<'a>(&mut self, keys: impl IntoIterator<Item = &'a Key>) {
-        let rows = self.vis_rows(keys);
-        if let Err(e) = self.store.save_visibility(&rows) {
-            tracing::error!("saving visibility records failed: {e:#}");
-        }
-    }
-
-    /// At start-up: give runs whose record is missing or behind a fresh one, and refresh the
-    /// records of open runs (their search attributes may have changed just before a crash).
+    /// At start-up: refresh the records of open runs (their search attributes may have changed
+    /// just before a crash), then give runs whose record is missing (a database from before
+    /// visibility records) or behind a fresh one, a thousand at a time, from their saved state
+    /// only. A run that can't be read is logged and skipped.
     pub fn backfill_visibility(&mut self) -> anyhow::Result<()> {
-        let open: Vec<Key> = self.execs.keys().cloned().collect();
-        self.record_visibility(open.iter());
-        let mut loaded = Vec::new();
-        for k in self.store.runs_without_visibility()? {
-            if self
-                .ensure_loaded(&k)
-                .map_err(|e| anyhow::anyhow!(e.message().to_string()))?
-            {
-                loaded.push(k);
+        let open: Vec<VisRow> = self.execs.values().map(|ex| self.vis_row(&ex.s)).collect();
+        if let Err(e) = self.store.save_visibility(&open) {
+            tracing::error!("refreshing visibility records failed: {e:#}");
+        }
+        let mut after: Option<Key> = None;
+        let mut written = 0;
+        loop {
+            let batch = match self.store.runs_without_visibility(after.as_ref(), 1000) {
+                Ok(b) => b,
+                Err(e) => {
+                    tracing::error!("looking for runs without visibility records failed: {e:#}");
+                    break;
+                }
+            };
+            let Some((last, _)) = batch.last() else { break };
+            after = Some(last.clone());
+            let full = batch.len() == 1000;
+            let mut rows = Vec::new();
+            for (key, state) in batch {
+                match state {
+                    Ok(s) => rows.push(self.vis_row(&s)),
+                    Err(e) => tracing::error!("run {key:?} can't be read, no visibility record: {e:#}"),
+                }
+            }
+            written += rows.len();
+            if let Err(e) = self.store.save_visibility(&rows) {
+                tracing::error!("writing {} visibility records failed: {e:#}", rows.len());
+            }
+            if !full {
+                break;
             }
         }
-        if loaded.is_empty() {
-            return Ok(());
+        if written > 0 {
+            tracing::info!("wrote visibility records for {written} runs");
         }
-        // Parents first, so children find their root.
-        loaded.sort_by_key(|k| (self.execs[k].s.parent.is_some(), self.execs[k].s.start_ms));
-        for k in &loaded {
-            let row = self.vis_row(&self.execs[k]);
-            self.store.save_visibility(&[row])?;
-            if !self.execs[k].s.is_open() {
-                self.execs.remove(k);
-            }
-        }
-        tracing::info!("wrote visibility records for {} runs", loaded.len());
         Ok(())
     }
+}
 
-    /// A visibility record as the list APIs answer it.
-    fn vis_info(row: VisRow, aliases: &Aliases) -> workflow_pb::WorkflowExecutionInfo {
-        let start = ts_from_sql(&row.start_time);
-        let mut exec_time = ts_from_sql(&row.execution_time);
-        if exec_time.as_ref().is_none_or(|t| t.seconds <= 0 && t.nanos == 0) {
-            exec_time = start;
-        }
-        // Always present, possibly empty, as the Go server answers.
-        let search_attributes = Some(common::SearchAttributes {
-            indexed_fields: row
-                .search_attributes
-                .as_deref()
-                .map(|j| stored_fields(j, aliases))
-                .unwrap_or_default(),
+/// A visibility record as the list APIs answer it.
+fn vis_info(row: VisRow, aliases: &Aliases) -> workflow_pb::WorkflowExecutionInfo {
+    let start = ts_from_sql(&row.start_time);
+    let mut exec_time = ts_from_sql(&row.execution_time);
+    if exec_time.as_ref().is_none_or(|t| t.seconds <= 0 && t.nanos == 0) {
+        exec_time = start;
+    }
+    // Always present, possibly empty, as the Go server answers.
+    let search_attributes = Some(common::SearchAttributes {
+        indexed_fields: row
+            .search_attributes
+            .as_deref()
+            .map(|j| stored_fields(j, aliases))
+            .unwrap_or_default(),
+    });
+    let open = row.status == enums::WorkflowExecutionStatus::Running as i32
+        || row.status == enums::WorkflowExecutionStatus::Paused as i32;
+    let mut info = workflow_pb::WorkflowExecutionInfo {
+        execution: Some(common::WorkflowExecution {
+            workflow_id: row.workflow_id,
+            run_id: row.run_id,
+        }),
+        r#type: Some(common::WorkflowType {
+            name: row.workflow_type,
+        }),
+        start_time: start,
+        execution_time: exec_time,
+        memo: Some(common::Memo::decode(row.memo.as_slice()).unwrap_or_default()),
+        search_attributes,
+        task_queue: row.task_queue,
+        status: row.status,
+        root_execution: Some(common::WorkflowExecution {
+            workflow_id: row.root_workflow_id,
+            run_id: row.root_run_id,
+        }),
+        ..Default::default()
+    };
+    if let Some(pw) = row.parent_workflow_id.filter(|w| !w.is_empty()) {
+        info.parent_execution = Some(common::WorkflowExecution {
+            workflow_id: pw,
+            run_id: row.parent_run_id.unwrap_or_default(),
         });
-        let open = row.status == enums::WorkflowExecutionStatus::Running as i32
-            || row.status == enums::WorkflowExecutionStatus::Paused as i32;
-        let mut info = workflow_pb::WorkflowExecutionInfo {
-            execution: Some(common::WorkflowExecution {
-                workflow_id: row.workflow_id,
-                run_id: row.run_id,
-            }),
-            r#type: Some(common::WorkflowType {
-                name: row.workflow_type,
-            }),
-            start_time: start,
-            execution_time: exec_time,
-            memo: Some(common::Memo::decode(row.memo.as_slice()).unwrap_or_default()),
-            search_attributes,
-            task_queue: row.task_queue,
-            status: row.status,
-            root_execution: Some(common::WorkflowExecution {
-                workflow_id: row.root_workflow_id,
-                run_id: row.root_run_id,
-            }),
-            ..Default::default()
-        };
-        if let Some(pw) = row.parent_workflow_id.filter(|w| !w.is_empty()) {
-            info.parent_execution = Some(common::WorkflowExecution {
-                workflow_id: pw,
-                run_id: row.parent_run_id.unwrap_or_default(),
-            });
-        }
-        if !open {
-            info.close_time = Some(row.close_time.as_deref().and_then(ts_from_sql).unwrap_or_default());
-            info.execution_duration = Some(dur_from_ns(row.execution_duration.unwrap_or(0)));
-            info.history_length = row.history_length.unwrap_or(0);
-            info.history_size_bytes = row.history_size_bytes.unwrap_or(0);
-            info.state_transition_count = row.state_transition_count.unwrap_or(0);
-        }
-        info
+    }
+    if !open {
+        info.close_time = Some(row.close_time.as_deref().and_then(ts_from_sql).unwrap_or_default());
+        info.execution_duration = Some(dur_from_ns(row.execution_duration.unwrap_or(0)));
+        info.history_length = row.history_length.unwrap_or(0);
+        info.history_size_bytes = row.history_size_bytes.unwrap_or(0);
+        info.state_transition_count = row.state_transition_count.unwrap_or(0);
+    }
+    info
+}
+
+/// Go's time range (years 1 to 9999), which a page token's query time must be in.
+const MIN_QUERY_TIME_NS: i128 = -62_135_596_800 * 1_000_000_000;
+const MAX_QUERY_TIME_NS: i128 = 253_402_300_799 * 1_000_000_000;
+
+impl Engine {
+    /// Check the namespace, make sure every change is saved, and take its aliases: the only part
+    /// of a visibility read that needs the lock.
+    fn visibility_snapshot(&self, ns: &str) -> R<Arc<Aliases>> {
+        let mut g = self.lock();
+        g.ns_id(ns)?;
+        g.commit()?;
+        Ok(g.ns_aliases(ns))
     }
 
-    /// Compile a visibility query for a namespace.
-    pub fn compile_query(&self, ns: &str, query: &str, now_ns: i128) -> R<Compiled> {
-        vquery::compile(query, &self.ns_aliases(ns), now_ns)
+    /// A visibility read, on the read-only connection when there is one.
+    fn read_visibility<T>(&self, f: impl FnOnce(&rusqlite::Connection) -> anyhow::Result<T>) -> anyhow::Result<T> {
+        match &self.vis_reader {
+            Some(r) => r.with(f),
+            None => self.lock().store.read_visibility(f),
+        }
     }
 
     /// One page of runs matching a visibility query (`ListWorkflowExecutions`).
-    pub fn list(
-        &mut self,
+    pub fn list_runs(
+        &self,
         ns: &str,
         query: &str,
         page_size: i32,
         token: &[u8],
     ) -> R<(Vec<workflow_pb::WorkflowExecutionInfo>, Vec<u8>)> {
-        self.ns_id(ns)?;
+        let aliases = self.visibility_snapshot(ns)?;
         let size = if page_size <= 0 || page_size > MAX_PAGE_SIZE {
             MAX_PAGE_SIZE
         } else {
@@ -431,46 +576,40 @@ impl Inner {
         let tok: Option<PageToken> = if token.is_empty() {
             None
         } else {
-            Some(serde_json::from_slice(token).map_err(|e| json_error(token, e))?)
+            let t: PageToken = serde_json::from_slice(token).map_err(|e| json_error(token, e))?;
+            if !(MIN_QUERY_TIME_NS..=MAX_QUERY_TIME_NS).contains(&t.query_time) {
+                return Err(Status::unknown("parsing time: year outside of range [0,9999]"));
+            }
+            Some(t)
         };
         let query_time = tok.as_ref().map(|t| t.query_time).unwrap_or_else(now_ns);
-        let c = self.compile_query(ns, query, query_time)?;
-        // Make sure in-memory changes are recorded.
-        self.commit()?;
+        let c = vquery::compile(query, &aliases, query_time)?;
         let rows = self
-            .store
-            .visibility_page(ns, &c.where_sql, size, tok.as_ref())
+            .read_visibility(|conn| crate::store::visibility_page(conn, ns, &c.where_sql, size, tok.as_ref()))
             .map_err(|e| Status::unavailable(format!("ListWorkflowExecutions operation failed: {e}")))?;
         let next = match rows.last() {
-            Some(last) if rows.len() as i64 == size => serde_json::to_vec(&PageToken {
-                close_time: last
-                    .close_time
-                    .clone()
-                    .unwrap_or_else(|| sadefs::MAX_SQL_TIME.to_string()),
-                start_time: last.start_time.clone(),
-                run_id: last.run_id.clone(),
-                query_time,
-            })
-            .unwrap_or_default(),
+            Some(last) if rows.len() as i64 == size => {
+                serde_json::to_vec(&page_token(last, query_time)).unwrap_or_default()
+            }
             _ => vec![],
         };
-        let aliases = self.ns_aliases(ns);
-        Ok((rows.into_iter().map(|r| Inner::vis_info(r, &aliases)).collect(), next))
+        Ok((rows.into_iter().map(|r| vis_info(r, &aliases)).collect(), next))
     }
 
     /// How many runs match a visibility query, optionally grouped (`CountWorkflowExecutions`).
-    pub fn count(&mut self, ns: &str, query: &str) -> R<wsv1::CountWorkflowExecutionsResponse> {
-        self.ns_id(ns)?;
-        let c = self.compile_query(ns, query, now_ns())?;
-        self.commit()?;
+    pub fn count_runs(&self, ns: &str, query: &str) -> R<wsv1::CountWorkflowExecutionsResponse> {
+        let aliases = self.visibility_snapshot(ns)?;
+        let c = vquery::compile(query, &aliases, now_ns())?;
         let failed = |e: anyhow::Error| Status::unavailable(format!("CountWorkflowExecutions operation failed: {e}"));
         let Some(group) = c.group_by else {
-            let count = self.store.visibility_count(ns, &c.where_sql).map_err(failed)?;
+            let count = self
+                .read_visibility(|conn| crate::store::visibility_count(conn, ns, &c.where_sql))
+                .map_err(failed)?;
             return Ok(wsv1::CountWorkflowExecutionsResponse { count, groups: vec![] });
         };
+        let col = sadefs::column_sql(&group.field);
         let rows = self
-            .store
-            .visibility_count_groups(ns, &c.where_sql, &sadefs::column_sql(&group.field))
+            .read_visibility(|conn| crate::store::visibility_count_groups(conn, ns, &c.where_sql, &col))
             .map_err(failed)?;
         let mut resp = wsv1::CountWorkflowExecutionsResponse::default();
         for (v, n) in rows {
@@ -498,36 +637,40 @@ impl Inner {
     }
 
     /// Every run matching a visibility query, as (workflow id, run id), newest first — for
-    /// operations that act on a selection of runs.
+    /// operations that act on a selection of runs. Doesn't hold the engine lock while reading.
     #[allow(dead_code)] // for batch operations
-    pub fn select_runs(&mut self, ns: &str, query: &str) -> R<Vec<(String, String)>> {
-        self.ns_id(ns)?;
-        let c = self.compile_query(ns, query, now_ns())?;
-        self.commit()?;
+    pub fn select_runs(&self, ns: &str, query: &str) -> R<Vec<(String, String)>> {
+        let aliases = self.visibility_snapshot(ns)?;
+        let c = vquery::compile(query, &aliases, now_ns())?;
         let mut out = Vec::new();
         let mut after: Option<PageToken> = None;
         loop {
             let rows = self
-                .store
-                .visibility_page(ns, &c.where_sql, MAX_PAGE_SIZE as i64, after.as_ref())
+                .read_visibility(|conn| {
+                    crate::store::visibility_page(conn, ns, &c.where_sql, MAX_PAGE_SIZE as i64, after.as_ref())
+                })
                 .map_err(internal)?;
             let full = rows.len() == MAX_PAGE_SIZE as usize;
             if let Some(last) = rows.last() {
-                after = Some(PageToken {
-                    close_time: last
-                        .close_time
-                        .clone()
-                        .unwrap_or_else(|| sadefs::MAX_SQL_TIME.to_string()),
-                    start_time: last.start_time.clone(),
-                    run_id: last.run_id.clone(),
-                    query_time: 0,
-                });
+                after = Some(page_token(last, 0));
             }
             out.extend(rows.into_iter().map(|r| (r.workflow_id, r.run_id)));
             if !full {
                 return Ok(out);
             }
         }
+    }
+}
+
+fn page_token(last: &VisRow, query_time: i128) -> PageToken {
+    PageToken {
+        close_time: last
+            .close_time
+            .clone()
+            .unwrap_or_else(|| sadefs::MAX_SQL_TIME.to_string()),
+        start_time: last.start_time.clone(),
+        run_id: last.run_id.clone(),
+        query_time,
     }
 }
 
@@ -644,7 +787,7 @@ mod tests {
     }
 
     fn ids(eng: &Engine, q: &str) -> Vec<String> {
-        let (rows, _) = eng.lock().list("ns", q, 0, &[]).unwrap();
+        let (rows, _) = eng.list_runs("ns", q, 0, &[]).unwrap();
         rows.into_iter().map(|r| r.execution.unwrap().workflow_id).collect()
     }
 
@@ -688,7 +831,7 @@ mod tests {
         let eng = Engine::open(Store::open(&path).unwrap()).unwrap();
         assert_eq!(ids(&eng, "Color = 'red'"), vec!["w1"]);
         assert_eq!(ids(&eng, "WorkflowType = 'T'"), vec!["w2", "w1"]);
-        let c = eng.lock().count("ns", "GROUP BY ExecutionStatus").unwrap();
+        let c = eng.count_runs("ns", "GROUP BY ExecutionStatus").unwrap();
         assert_eq!((c.count, c.groups.len()), (2, 1));
         drop(eng);
         // A database written before the visibility table existed.
@@ -710,6 +853,33 @@ mod tests {
             ids(&eng, "ExecutionStatus = 'Running' AND CloseTime IS NULL"),
             vec!["w2", "w1"]
         );
+        // A forged page token with an impossible query time.
+        let tok = br#"{"CloseTime":"x","StartTime":"y","RunID":"z","QueryTime":1000000000000000000000000000}"#;
+        assert_eq!(
+            eng.list_runs("ns", "", 1, tok).unwrap_err().code(),
+            tonic::Code::Unknown
+        );
+        assert_eq!(
+            eng.count_runs("ns", "CustomDoubleField = 1e999").unwrap_err().message(),
+            "invalid query: invalid search attribute: CustomDoubleField"
+        );
+        assert_eq!(
+            eng.count_runs("ns", "Double01 = 1e999").unwrap_err().message(),
+            "invalid query: invalid expression: unable to parse value \"1e999\""
+        );
+        drop(eng);
+        // A run whose state can't be read doesn't stop the server starting.
+        rusqlite::Connection::open(&path)
+            .unwrap()
+            .execute_batch(
+                "DELETE FROM executions_visibility;
+                 INSERT INTO executions SELECT namespace, 'broken', workflow_id, workflow_type, task_queue, 2,
+                    start_ms, close_ms, x'ffffffff', info FROM executions LIMIT 1;",
+            )
+            .unwrap();
+        let eng = Engine::open(Store::open(&path).unwrap()).unwrap();
+        assert_eq!(ids(&eng, "WorkflowType = 'T'"), vec!["w2", "w1"]);
+        drop(eng);
         for ext in ["", "-wal", "-shm"] {
             let _ = std::fs::remove_file(format!("{path}{ext}"));
         }

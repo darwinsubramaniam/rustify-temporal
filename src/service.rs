@@ -965,8 +965,7 @@ impl WorkflowService for Svc {
         self.check_ns(&r.namespace, ALLOW_DEFAULT)?;
         let (executions, next_page_token) =
             self.engine
-                .lock()
-                .list(&r.namespace, &r.query, r.page_size, &r.next_page_token)?;
+                .list_runs(&r.namespace, &r.query, r.page_size, &r.next_page_token)?;
         Ok(Response::new(wsv1::ListWorkflowExecutionsResponse {
             executions,
             next_page_token,
@@ -981,8 +980,7 @@ impl WorkflowService for Svc {
         self.check_ns(&r.namespace, ALLOW_DEFAULT)?;
         let (executions, next_page_token) =
             self.engine
-                .lock()
-                .list(&r.namespace, &r.query, r.page_size, &r.next_page_token)?;
+                .list_runs(&r.namespace, &r.query, r.page_size, &r.next_page_token)?;
         Ok(Response::new(wsv1::ScanWorkflowExecutionsResponse {
             executions,
             next_page_token,
@@ -998,8 +996,7 @@ impl WorkflowService for Svc {
         let query = listing::open_query(&r)?;
         let (executions, next_page_token) =
             self.engine
-                .lock()
-                .list(&r.namespace, &query, r.maximum_page_size, &r.next_page_token)?;
+                .list_runs(&r.namespace, &query, r.maximum_page_size, &r.next_page_token)?;
         Ok(Response::new(wsv1::ListOpenWorkflowExecutionsResponse {
             executions,
             next_page_token,
@@ -1015,8 +1012,7 @@ impl WorkflowService for Svc {
         let query = listing::closed_query(&r)?;
         let (executions, next_page_token) =
             self.engine
-                .lock()
-                .list(&r.namespace, &query, r.maximum_page_size, &r.next_page_token)?;
+                .list_runs(&r.namespace, &query, r.maximum_page_size, &r.next_page_token)?;
         Ok(Response::new(wsv1::ListClosedWorkflowExecutionsResponse {
             executions,
             next_page_token,
@@ -1045,7 +1041,7 @@ impl WorkflowService for Svc {
     ) -> Res<wsv1::CountWorkflowExecutionsResponse> {
         let r = r.into_inner();
         self.check_ns(&r.namespace, ALLOW_DEFAULT)?;
-        Ok(Response::new(self.engine.lock().count(&r.namespace, &r.query)?))
+        Ok(Response::new(self.engine.count_runs(&r.namespace, &r.query)?))
     }
 
     async fn get_search_attributes(

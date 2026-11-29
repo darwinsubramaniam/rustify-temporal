@@ -29,8 +29,22 @@ from temporalio.api.command.v1 import (
     StartChildWorkflowExecutionCommandAttributes,
     UpsertWorkflowSearchAttributesCommandAttributes,
 )
-from temporalio.api.common.v1 import Memo, Payload, SearchAttributes, WorkflowExecution, WorkflowType
-from temporalio.api.enums.v1 import CommandType, IndexedValueType, WorkflowExecutionStatus
+from temporalio.api.common.v1 import (
+    Memo,
+    Payload,
+    RetryPolicy,
+    SearchAttributes,
+    WorkerVersionStamp,
+    WorkflowExecution,
+    WorkflowType,
+)
+from temporalio.api.enums.v1 import (
+    CommandType,
+    EventType,
+    IndexedValueType,
+    WorkflowExecutionStatus,
+    WorkflowTaskFailedCause,
+)
 from temporalio.api.failure.v1 import Failure
 from temporalio.api.filter.v1 import StartTimeFilter, StatusFilter, WorkflowExecutionFilter, WorkflowTypeFilter
 from temporalio.api.namespace.v1 import NamespaceConfig
@@ -39,13 +53,16 @@ from temporalio.api.workflowservice.v1 import (
     CountWorkflowExecutionsRequest,
     DescribeNamespaceRequest,
     GetSearchAttributesRequest,
+    GetWorkflowExecutionHistoryRequest,
     ListArchivedWorkflowExecutionsRequest,
     ListClosedWorkflowExecutionsRequest,
     ListOpenWorkflowExecutionsRequest,
     ListWorkflowExecutionsRequest,
     PollWorkflowTaskQueueRequest,
+    ResetWorkflowExecutionRequest,
     RespondWorkflowTaskCompletedRequest,
     ScanWorkflowExecutionsRequest,
+    SignalWithStartWorkflowExecutionRequest,
     StartWorkflowExecutionRequest,
     TerminateWorkflowExecutionRequest,
     UpdateNamespaceRequest,
@@ -82,6 +99,11 @@ def status_name(s: int) -> str:
     return WorkflowExecutionStatus.Name(s).replace("WORKFLOW_EXECUTION_STATUS_", "")
 
 
+def tidy(message: str) -> str:
+    """Go messages that print protos have random double spaces (on purpose, per build)."""
+    return re.sub(r"\s+", " ", message.replace("\xa0", " "))
+
+
 async def vis(fn, req, attempts: int = 200):
     """A visibility call, retried while the Go server rate-limits it. Errors become their code and message."""
     for _ in range(attempts):
@@ -91,7 +113,7 @@ async def vis(fn, req, attempts: int = 200):
             if e.status.name == "RESOURCE_EXHAUSTED":
                 await asyncio.sleep(0.25)
                 continue
-            return {"error": e.status.name, "message": e.message}
+            return {"error": e.status.name, "message": tidy(e.message)}
     return {"error": "still rate limited"}
 
 
@@ -212,7 +234,7 @@ class Wf:
         self.tq = tq
         return r
 
-    async def task(self, commands):
+    async def task(self, commands, **kw):
         """Answer this run's next workflow task with `commands`."""
         for _ in range(10):
             t = await self.ws.poll_workflow_task_queue(
@@ -223,11 +245,27 @@ class Wf:
                 continue
             await self.ws.respond_workflow_task_completed(
                 RespondWorkflowTaskCompletedRequest(
-                    namespace=NS, task_token=t.task_token, commands=list(commands), identity="vis"
+                    namespace=NS, task_token=t.task_token, commands=list(commands), identity="vis", **kw
                 )
             )
             return
         raise RuntimeError(f"no workflow task for {self.wid}")
+
+    async def try_task(self, commands) -> dict:
+        """Answer the next workflow task; what the server said (refusals included)."""
+        try:
+            await self.task(commands)
+            return {"code": "OK"}
+        except RPCError as e:
+            return {"code": e.status.name, "message": tidy(e.message)}
+
+    async def history(self, run_id: str = "") -> list:
+        h = await self.ws.get_workflow_execution_history(
+            GetWorkflowExecutionHistoryRequest(
+                namespace=NS, execution=WorkflowExecution(workflow_id=self.wid, run_id=run_id)
+            )
+        )
+        return list(h.history.events)
 
     async def complete(self):
         await self.task(
@@ -791,7 +829,7 @@ async def s_start_validation(c):
             await r.start(search_attributes=attrs)
             out[name] = "OK"
         except RPCError as e:
-            out[name] = {"error": e.status.name, "message": e.message}
+            out[name] = {"error": e.status.name, "message": tidy(e.message)}
     return out
 
 
@@ -806,7 +844,7 @@ async def s_namespace_aliases(c):
             )
             return "OK"
         except RPCError as e:
-            return {"error": e.status.name, "message": e.message}
+            return {"error": e.status.name, "message": tidy(e.message)}
 
     out = {
         "field taken": await update({"Keyword01": "Other"}),
@@ -833,6 +871,176 @@ async def register_aliases(c) -> None:
     raise RuntimeError("aliases never became usable")
 
 
+def failed_tasks(events) -> list:
+    """The workflow task failures in a history: cause and message."""
+    return [
+        [
+            WorkflowTaskFailedCause.Name(e.workflow_task_failed_event_attributes.cause),
+            tidy(e.workflow_task_failed_event_attributes.failure.message),
+        ]
+        for e in events
+        if e.event_type == EventType.EVENT_TYPE_WORKFLOW_TASK_FAILED
+    ]
+
+
+def started_search_attributes(events) -> dict:
+    a = events[0].workflow_execution_started_event_attributes
+    return {
+        "search_attributes": {k: json.loads(v.data) for k, v in sorted(a.search_attributes.indexed_fields.items())},
+        "memo": {k: json.loads(v.data) for k, v in sorted(a.memo.fields.items())},
+    }
+
+
+async def s_command_validation(c):
+    """Bad search attributes in commands fail the workflow task, as on the Go server."""
+    ws = c.workflow_service
+    r = Wf(c, "cmdsa", f"VisCommands-{TAG}")
+    await r.start()
+    child = StartChildWorkflowExecutionCommandAttributes(
+        namespace=NS,
+        workflow_id=f"vis-cmdsa-child-{TAG}",
+        workflow_type=WorkflowType(name="Child"),
+        task_queue=TaskQueue(name=f"tq-vis-cmdsa-child-{TAG}"),
+    )
+    can = ContinueAsNewWorkflowExecutionCommandAttributes(workflow_type=WorkflowType(name=f"VisCommands-{TAG}"))
+    out = {}
+    cases = [
+        ("upsert unmapped alias", [upsert_cmd(sa(NotRegistered="x"))]),
+        ("upsert wrong type", [upsert_cmd(sa(CustomIntField="abc"))]),
+        ("upsert system attribute", [upsert_cmd(sa(ExecutionStatus="x"))]),
+        ("upsert nothing", [upsert_cmd(SearchAttributes())]),
+        ("upsert unset", [Command(command_type=CommandType.COMMAND_TYPE_UPSERT_WORKFLOW_SEARCH_ATTRIBUTES)]),
+    ]
+    for name, attrs in [("unmapped", sa(NotRegistered="x")), ("wrong type", sa(CustomBoolField="yes"))]:
+        bad_child = StartChildWorkflowExecutionCommandAttributes()
+        bad_child.CopyFrom(child)
+        bad_child.search_attributes.CopyFrom(attrs)
+        cases.append(
+            (
+                f"child {name}",
+                [
+                    Command(
+                        command_type=CommandType.COMMAND_TYPE_START_CHILD_WORKFLOW_EXECUTION,
+                        start_child_workflow_execution_command_attributes=bad_child,
+                    )
+                ],
+            )
+        )
+        bad_can = ContinueAsNewWorkflowExecutionCommandAttributes()
+        bad_can.CopyFrom(can)
+        bad_can.search_attributes.CopyFrom(attrs)
+        cases.append(
+            (
+                f"continue-as-new {name}",
+                [
+                    Command(
+                        command_type=CommandType.COMMAND_TYPE_CONTINUE_AS_NEW_WORKFLOW_EXECUTION,
+                        continue_as_new_workflow_execution_command_attributes=bad_can,
+                    )
+                ],
+            )
+        )
+    for name, cmds in cases:
+        out[name] = await r.try_task(cmds)
+    out["good upsert after refusals"] = await r.try_task([upsert_cmd(sa(CustomKeywordField="fine"))])
+    events = await r.history()
+    out["failed tasks in history"] = failed_tasks(events)
+    out["searchable"] = await settle(ws, f"WorkflowId = '{r.wid}' AND CustomKeywordField = 'fine'", 1)
+    # Signal-with-start checks search attributes even when the workflow is running.
+    for name, attrs in [("unmapped", sa(NotRegistered="x")), ("wrong type", sa(CustomIntField="abc"))]:
+        try:
+            await ws.signal_with_start_workflow_execution(
+                SignalWithStartWorkflowExecutionRequest(
+                    namespace=NS,
+                    workflow_id=r.wid,
+                    workflow_type=WorkflowType(name=r.wtype),
+                    task_queue=TaskQueue(name=r.tq),
+                    signal_name="s",
+                    search_attributes=attrs,
+                    request_id=str(uuid.uuid4()),
+                )
+            )
+            out[f"signal-with-start running, {name}"] = "OK"
+        except RPCError as e:
+            out[f"signal-with-start running, {name}"] = {"code": e.status.name, "message": tidy(e.message)}
+    out["signals received"] = sum(
+        1 for e in await r.history() if e.event_type == EventType.EVENT_TYPE_WORKFLOW_EXECUTION_SIGNALED
+    )
+    await r.terminate()
+    return out
+
+
+async def s_retry(c):
+    """A retried run starts with the first run's memo and search attributes (not upserted ones
+    nor BuildIds), as the Go server's retries do."""
+    ws = c.workflow_service
+    wtype = f"VisRetry-{TAG}"
+    r = Wf(c, "retry", wtype)
+    await r.start(
+        search_attributes=sa(CustomKeywordField="at start"),
+        memo=Memo(fields={"m": jp("start")}),
+        retry_policy=RetryPolicy(initial_interval=secs(1), maximum_attempts=2),
+    )
+    await r.task(
+        [
+            upsert_cmd(sa(CustomKeywordField="upserted", CustomIntField=7)),
+            Command(
+                command_type=CommandType.COMMAND_TYPE_MODIFY_WORKFLOW_PROPERTIES,
+                modify_workflow_properties_command_attributes=ModifyWorkflowPropertiesCommandAttributes(
+                    upserted_memo=Memo(fields={"m": jp("changed")})
+                ),
+            ),
+            Command(
+                command_type=CommandType.COMMAND_TYPE_FAIL_WORKFLOW_EXECUTION,
+                fail_workflow_execution_command_attributes=FailWorkflowExecutionCommandAttributes(
+                    failure=Failure(message="try again")
+                ),
+            ),
+        ],
+        worker_version_stamp=WorkerVersionStamp(build_id="b1"),
+    )
+    base = f"WorkflowType = '{wtype}'"
+    out = {"runs": await settle(ws, base, 2)}
+    out["infos"] = await list_infos(ws, base)
+    out["retry start event"] = started_search_attributes(await r.history())
+    out["retry run by start value"] = await count(ws, f"{base} AND CustomKeywordField = 'at start'")
+    out["build ids"] = await count(ws, f"{base} AND BuildIds = 'unversioned:b1'")
+    await r.terminate()
+    return out
+
+
+async def s_reset_build_ids(c):
+    """A reset run keeps the BuildIds of the workflow tasks before the reset point."""
+    ws = c.workflow_service
+    wtype = f"VisReset-{TAG}"
+    r = Wf(c, "reset", wtype)
+    await r.start()
+    await r.task([], worker_version_stamp=WorkerVersionStamp(build_id="b1"))
+    await ws.signal_workflow_execution(
+        wp.SignalWorkflowExecutionRequest(
+            namespace=NS, workflow_execution=WorkflowExecution(workflow_id=r.wid), signal_name="s", request_id="y"
+        )
+    )
+    await r.task([], worker_version_stamp=WorkerVersionStamp(build_id="b2"))
+    base = f"WorkflowType = '{wtype}'"
+    out = {"before reset": await settle(ws, f"{base} AND BuildIds = 'unversioned:b2'", 1)}
+    reset = await ws.reset_workflow_execution(
+        ResetWorkflowExecutionRequest(
+            namespace=NS,
+            workflow_execution=WorkflowExecution(workflow_id=r.wid),
+            reason="parity",
+            workflow_task_finish_event_id=8,
+            request_id=str(uuid.uuid4()),
+        )
+    )
+    out["runs"] = await settle(ws, f"{base} AND ExecutionStatus = 'Terminated'", 1)
+    out["reset run keeps b1"] = await settle(ws, f"RunId = '{reset.run_id}' AND BuildIds = 'unversioned:b1'", 1)
+    out["reset run without b2"] = await count(ws, f"RunId = '{reset.run_id}' AND BuildIds = 'unversioned:b2'")
+    out["infos"] = await list_infos(ws, base)
+    await r.terminate()
+    return out
+
+
 SCENARIOS = [
     s_search_attributes,
     s_query_errors,
@@ -841,6 +1049,9 @@ SCENARIOS = [
     s_children,
     s_archived,
     s_start_validation,
+    s_command_validation,
+    s_retry,
+    s_reset_build_ids,
 ]
 
 

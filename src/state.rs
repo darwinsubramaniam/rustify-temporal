@@ -20,6 +20,11 @@ pub struct ParentInfo {
     pub run_id: String,
     #[prost(int64, tag = "5")]
     pub initiated_event_id: i64,
+    /// The root of the parent's chain of runs (the top-level workflow), set when the child starts.
+    #[prost(string, tag = "6")]
+    pub root_workflow_id: String,
+    #[prost(string, tag = "7")]
+    pub root_run_id: String,
 }
 
 /// The workflow task currently scheduled or running.
