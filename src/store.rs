@@ -10,6 +10,9 @@ use crate::util::{history, workflow_pb};
 
 pub struct Store {
     conn: Connection,
+    /// Schedule rows to write (None: delete) with the next save, in the same transaction as the
+    /// runs the schedules started.
+    pending_schedules: std::collections::HashMap<(String, String), Option<Vec<u8>>>,
 }
 
 /// One run to save: its state, the events not yet saved, and its visibility record.
@@ -77,7 +80,10 @@ impl Store {
                 PRIMARY KEY (namespace, schedule_id)
              );",
         )?;
-        Ok(Store { conn })
+        Ok(Store {
+            conn,
+            pending_schedules: Default::default(),
+        })
     }
 
     pub fn load_namespaces(&self) -> Result<Vec<Vec<u8>>> {
@@ -104,12 +110,41 @@ impl Store {
         Ok(rows.collect::<Result<Vec<_>, _>>()?)
     }
 
-    pub fn save_schedule(&self, ns: &str, id: &str, data: &[u8]) -> Result<()> {
-        self.conn.execute(
-            "INSERT INTO schedules(namespace, schedule_id, data) VALUES (?1, ?2, ?3)
-             ON CONFLICT(namespace, schedule_id) DO UPDATE SET data = excluded.data",
-            params![ns, id, data],
-        )?;
+    /// Queue a schedule row (None: remove it) for the next [`Store::save`] or
+    /// [`Store::flush_schedules`].
+    pub fn queue_schedule(&mut self, ns: &str, id: &str, data: Option<Vec<u8>>) {
+        self.pending_schedules.insert((ns.to_string(), id.to_string()), data);
+    }
+
+    fn write_schedules(
+        tx: &rusqlite::Transaction<'_>,
+        pending: &std::collections::HashMap<(String, String), Option<Vec<u8>>>,
+    ) -> Result<()> {
+        for ((ns, id), data) in pending {
+            match data {
+                Some(d) => tx.execute(
+                    "INSERT INTO schedules(namespace, schedule_id, data) VALUES (?1, ?2, ?3)
+                     ON CONFLICT(namespace, schedule_id) DO UPDATE SET data = excluded.data",
+                    params![ns, id, d],
+                )?,
+                None => tx.execute(
+                    "DELETE FROM schedules WHERE namespace = ?1 AND schedule_id = ?2",
+                    params![ns, id],
+                )?,
+            };
+        }
+        Ok(())
+    }
+
+    /// Write queued schedule rows on their own (when no run changed).
+    pub fn flush_schedules(&mut self) -> Result<()> {
+        if self.pending_schedules.is_empty() {
+            return Ok(());
+        }
+        let tx = self.conn.transaction()?;
+        Self::write_schedules(&tx, &self.pending_schedules)?;
+        tx.commit()?;
+        self.pending_schedules.clear();
         Ok(())
     }
 
@@ -205,7 +240,9 @@ impl Store {
                 }
             }
         }
+        Self::write_schedules(&tx, &self.pending_schedules)?;
         tx.commit()?;
+        self.pending_schedules.clear();
         Ok(())
     }
 

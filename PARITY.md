@@ -106,7 +106,7 @@ queries, updates, children, continue-as-new, retries, cancel, terminate, history
 | `CreateSchedule` | 🟡 Partial | Matches the Go server (224-step check): validation, canonical specs, request-id dedupe, initial patch. Search attributes are kept but not checked against registered ones (custom search attributes are a missing area); the scheduler is not visible as a `temporal-sys-scheduler:` workflow. |
 | `DeleteSchedule` | ✅ Yes | The started workflows keep running; the id can be reused. Matches the Go server (224-step check). |
 | `DescribeSchedule` | ✅ Yes | Matches the Go server (224-step check): canonical spec, policies with defaults, recent and future actions, running workflows checked live, conflict token. |
-| `ListScheduleMatchingTimes` | ✅ Yes | Calendars, cron strings, intervals, time zones and DST, exclusions, start/end times and the Go server's deterministic jitter (224-step check). |
+| `ListScheduleMatchingTimes` | ✅ Yes | Calendars, cron strings, intervals, time zones and DST, exclusions, start/end times and the Go server's deterministic jitter (224-step check). A search past 200,000 excluded times stops with Go's spec-limit error (Go's own limit is off by default). |
 | `ListSchedules` | 🟡 Partial | Filters on ScheduleId and TemporalSchedulePaused (= / !=, AND, OR, parentheses), paging; no custom search attributes. |
 | `PatchSchedule` | ✅ Yes | Trigger (fixed or current time), backfills (ten per pass), pause and unpause, as on the Go server (224-step check). |
 | `UpdateSchedule` | 🟡 Partial | Matches the Go server (224-step check): conflict tokens, policy and spec changes, memo updates refused as for workflow-backed schedules. Search attributes are not checked against registered ones. |

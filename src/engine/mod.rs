@@ -599,7 +599,7 @@ impl Inner {
         self.enforce_history_limits();
         self.run_actions();
         if self.dirty.is_empty() {
-            return Ok(());
+            return self.store.flush_schedules().map_err(internal);
         }
         let keys: Vec<Key> = self.dirty.drain().collect();
         let mut snapshots = Vec::new();

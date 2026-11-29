@@ -36,6 +36,9 @@ const MAX_MATCHING_TIMES: usize = 1000;
 const LIST_MAX_PAGE_SIZE: i32 = 1000;
 /// How often a started workflow the scheduler waits on is checked.
 pub const WATCH_INTERVAL_MS: i64 = 100;
+/// How long before a watcher whose chain couldn't be resolved is installed again (the longest
+/// retry interval of Go's watcher activity).
+const WATCH_RETRY: Nanos = 30 * SEC;
 
 /// A schedule as saved: the Go scheduler workflow's input (schedule, info, internal state) plus
 /// what the workflow itself carried (memo, search attributes, whether it has closed).
@@ -53,6 +56,9 @@ pub struct SchedRecord {
     pub request_id: String,
     #[prost(int64, tag = "6")]
     pub created_ns: i64,
+    /// When the schedule was deleted or expired (it is purged after the namespace retention).
+    #[prost(int64, tag = "7")]
+    pub closed_ns: i64,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -74,6 +80,7 @@ pub struct Sched {
     pub closed: bool,
     request_id: String,
     created_ns: i64,
+    closed_ns: i64,
     cspec: Option<CompiledSpec>,
     /// When the scheduler next wakes up (0: only a signal or a watched workflow wakes it).
     pub wake_ns: Nanos,
@@ -177,6 +184,7 @@ impl Sched {
             closed: rec.closed,
             request_id: rec.request_id,
             created_ns: rec.created_ns,
+            closed_ns: rec.closed_ns,
             cspec: None,
             wake_ns: 0,
             watching: None,
@@ -199,6 +207,7 @@ impl Sched {
             closed: self.closed,
             request_id: self.request_id.clone(),
             created_ns: self.created_ns,
+            closed_ns: self.closed_ns,
         }
     }
 
@@ -360,7 +369,7 @@ impl Sched {
             self.add_start(at, at, t.overlap_policy, true);
         }
         for mut bfr in std::mem::take(&mut patch.backfill_request) {
-            bfr.start_time = Some(ns_ts(ts_ns(&bfr.start_time) - 1_000_000));
+            bfr.start_time = Some(ns_ts(ts_ns(&bfr.start_time).saturating_sub(1_000_000)));
             if self.st.ongoing_backfills.len() >= MAX_BUFFER {
                 self.info.buffer_dropped += 1;
                 continue;
@@ -568,18 +577,51 @@ impl Inner {
             if !s.closed {
                 // Catch up on whatever came due while the server was down.
                 s.wake_ns = now;
+            } else if s.closed_ns == 0 {
+                s.closed_ns = now;
             }
             self.schedules.insert((ns, id), s);
         }
         Ok(())
     }
 
+    /// Put a changed schedule back and queue its row: it is written in the same transaction as
+    /// the runs it started, when this change commits. The schedule stays in memory even if that
+    /// write fails (the next commit writes its latest state).
     fn save_sched(&mut self, s: Sched) -> R<()> {
         let rec = s.record().encode_to_vec();
-        self.store.save_schedule(&s.ns, &s.id, &rec).map_err(internal)?;
+        self.store.queue_schedule(&s.ns, &s.id, Some(rec));
         self.schedules.insert((s.ns.clone(), s.id.clone()), s);
         self.schedule_notify.notify_one();
         Ok(())
+    }
+
+    /// The namespace's retention: how long a closed schedule is kept (like a closed workflow).
+    fn retention_of(&self, ns: &str) -> Nanos {
+        self.namespaces
+            .get(ns)
+            .and_then(|n| n.desc.config.as_ref())
+            .map(|c| dur_ns(&c.workflow_execution_retention_ttl))
+            .unwrap_or(0)
+    }
+
+    /// Remove closed schedules whose retention has passed; returns the next purge time.
+    fn purge_closed_schedules(&mut self, now: Nanos) -> Option<Nanos> {
+        let mut next: Option<Nanos> = None;
+        let mut gone = vec![];
+        for (k, s) in self.schedules.iter().filter(|(_, s)| s.closed) {
+            let at = s.closed_ns.saturating_add(self.retention_of(&s.ns));
+            if at <= now {
+                gone.push(k.clone());
+            } else {
+                next = Some(next.map_or(at, |n| n.min(at)));
+            }
+        }
+        for k in gone {
+            self.schedules.remove(&k);
+            self.store.queue_schedule(&k.0, &k.1, None);
+        }
+        next
     }
 
     fn take_open_sched(&mut self, ns: &str, id: &str) -> Option<Sched> {
@@ -847,6 +889,7 @@ impl Inner {
         let exp = s.retention_expiration(next_wakeup);
         if exp != 0 && exp <= now {
             s.closed = true;
+            s.closed_ns = now;
             s.wake_ns = 0;
             s.watching = None;
             return;
@@ -878,13 +921,22 @@ impl Inner {
                 continue;
             };
             let mut run = s.wake_ns != 0 && s.wake_ns <= now;
-            if let Some(w) = s.watching.clone()
-                && let Some(res) = self.watch_workflow(&s.ns, &w.workflow_id, &w.run_id)
-                && res.status != enums::WorkflowExecutionStatus::Running as i32
-            {
-                s.watching = None;
-                s.process_watcher_result(&w.workflow_id, res, true);
-                run = true;
+            if let Some(w) = s.watching.clone() {
+                match self.watch_workflow(&s.ns, &w.workflow_id, &w.run_id) {
+                    Some(res) if res.status != enums::WorkflowExecutionStatus::Running as i32 => {
+                        s.watching = None;
+                        s.process_watcher_result(&w.workflow_id, res, true);
+                        run = true;
+                    }
+                    Some(_) => {}
+                    None => {
+                        // The chain can't be resolved (Go's errWrongChain): drop the watcher and
+                        // let a later pass install a new one, after the watcher's retry delay.
+                        s.watching = None;
+                        let retry = now + WATCH_RETRY;
+                        s.wake_ns = if s.wake_ns == 0 { retry } else { s.wake_ns.min(retry) };
+                    }
+                }
             }
             if run {
                 self.iterate(&mut s, now, None, None);
@@ -895,7 +947,7 @@ impl Inner {
                 self.schedules.insert(k, s);
             }
         }
-        let mut next: Option<i64> = None;
+        let mut next: Option<i64> = self.purge_closed_schedules(now).map(|t| t.div_euclid(1_000_000) + 1);
         for s in self.schedules.values().filter(|s| !s.closed) {
             let at = if s.watching.is_some() {
                 Some(now / 1_000_000 + WATCH_INTERVAL_MS)
@@ -975,6 +1027,7 @@ impl Inner {
             closed: false,
             request_id: r.request_id,
             created_ns: now,
+            closed_ns: 0,
             cspec: None,
             wake_ns: 0,
             watching: None,
@@ -1130,6 +1183,7 @@ impl Inner {
             return Err(self.sched_not_found(ns, id));
         };
         s.closed = true;
+        s.closed_ns = now_ns();
         s.wake_ns = 0;
         s.watching = None;
         self.save_sched(s)
@@ -1167,7 +1221,13 @@ impl Inner {
         let mut t = ts_ns(&Some(start));
         let mut out = vec![];
         for _ in 0..MAX_MATCHING_TIMES {
-            t = s.next_time(t).next;
+            let n = s.next_time(t);
+            if n.limit_hit {
+                return Err(query_failed(
+                    "the schedule calendar specification has too many exclusions. Please modify the specification.",
+                ));
+            }
+            t = n.next;
             if t == 0 || t > end {
                 break;
             }
@@ -1659,6 +1719,82 @@ mod tests {
         assert_eq!(a.overlap_skipped, 1);
         let a = process_buffer_starts(&[b(OP::TerminateOther)], true, resolve);
         assert!(a.need_terminate && a.new_buffer.len() == 1);
+    }
+
+    fn create_req(id: &str, paused: bool) -> wsv1::CreateScheduleRequest {
+        wsv1::CreateScheduleRequest {
+            namespace: "default".into(),
+            schedule_id: id.into(),
+            request_id: new_id(),
+            schedule: Some(sched_pb::Schedule {
+                spec: Some(sched_pb::ScheduleSpec {
+                    interval: vec![sched_pb::IntervalSpec {
+                        interval: Some(ns_dur(3600 * SEC)),
+                        phase: None,
+                    }],
+                    ..Default::default()
+                }),
+                action: Some(sched_pb::ScheduleAction {
+                    action: Some(sched_pb::schedule_action::Action::StartWorkflow(
+                        workflow_pb::NewWorkflowExecutionInfo {
+                            workflow_id: "w".into(),
+                            workflow_type: Some(common::WorkflowType { name: "T".into() }),
+                            task_queue: Some(taskqueue::TaskQueue {
+                                name: "q".into(),
+                                ..Default::default()
+                            }),
+                            ..Default::default()
+                        },
+                    )),
+                }),
+                state: Some(sched_pb::ScheduleState {
+                    paused,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn schedules_and_their_runs_are_saved_together_and_purged_after_retention() {
+        let engine = Engine::open(crate::store::Store::open(":memory:").unwrap()).unwrap();
+        // A trigger at creation starts a run; the schedule row and the run commit together.
+        engine
+            .op(|i| {
+                let mut r = create_req("s1", true);
+                r.initial_patch = Some(sched_pb::SchedulePatch {
+                    trigger_immediately: Some(sched_pb::TriggerImmediatelyRequest::default()),
+                    ..Default::default()
+                });
+                i.create_schedule(r)
+            })
+            .unwrap();
+        let mut g = engine.lock();
+        let rows = g.store.load_schedules().unwrap();
+        assert_eq!(rows.len(), 1);
+        let rec = SchedRecord::decode(rows[0].2.as_slice()).unwrap();
+        let started = &rec.args.unwrap().info.unwrap().recent_actions[0];
+        let wid = started.start_workflow_result.as_ref().unwrap().workflow_id.clone();
+        assert!(g.current.contains_key(&("default".to_string(), wid)));
+        // Deleted: kept (closed) until the namespace retention passes, then removed everywhere.
+        g.delete_schedule("default", "s1").unwrap();
+        g.commit().unwrap();
+        assert!(g.schedule_tick().is_some(), "a purge should be pending");
+        assert!(g.schedules.contains_key(&("default".into(), "s1".into())));
+        let retention = g.retention_of("default");
+        g.schedules.get_mut(&("default".into(), "s1".into())).unwrap().closed_ns -= retention + SEC;
+        g.schedule_tick();
+        g.commit().unwrap();
+        assert!(!g.schedules.contains_key(&("default".into(), "s1".into())));
+        assert!(g.store.load_schedules().unwrap().is_empty());
+        assert!(
+            g.describe_schedule("default", "s1")
+                .unwrap_err()
+                .message()
+                .contains("workflow not found")
+        );
     }
 
     #[test]

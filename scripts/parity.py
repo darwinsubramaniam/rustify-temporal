@@ -72,7 +72,7 @@ NOTES = {
     "DescribeSchedule": "Matches the Go server (224-step check): canonical spec, policies with defaults, recent and future actions, running workflows checked live, conflict token.",
     "PatchSchedule": "Trigger (fixed or current time), backfills (ten per pass), pause and unpause, as on the Go server (224-step check).",
     "DeleteSchedule": "The started workflows keep running; the id can be reused. Matches the Go server (224-step check).",
-    "ListScheduleMatchingTimes": "Calendars, cron strings, intervals, time zones and DST, exclusions, start/end times and the Go server's deterministic jitter (224-step check).",
+    "ListScheduleMatchingTimes": "Calendars, cron strings, intervals, time zones and DST, exclusions, start/end times and the Go server's deterministic jitter (224-step check). A search past 200,000 excluded times stops with Go's spec-limit error (Go's own limit is off by default).",
 }
 
 GROUPS = [

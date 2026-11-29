@@ -857,7 +857,16 @@ pub struct NextTime {
     pub nominal: Nanos,
     /// 0 when there is no further time.
     pub next: Nanos,
+    /// The search gave up after [`MAX_SPEC_ITERATIONS`] excluded times (Go's
+    /// ErrComputeLimitExceeded): treated as no further time.
+    pub limit_hit: bool,
 }
+
+/// How many candidate times one next-time search may try before giving up: Go's
+/// SchedulerSpecMaxIterations knob. Go leaves it unlimited, but here the search runs under the
+/// engine lock, so an over-excluded spec (say every second of every day excluded) must not spin
+/// until the year 2100. 200,000 one-second steps cover more than two days of exclusions.
+pub const MAX_SPEC_ITERATIONS: usize = 200_000;
 
 #[derive(Clone, Debug)]
 pub struct CompiledSpec {
@@ -891,7 +900,10 @@ impl CompiledSpec {
         for iv in &self.spec.interval {
             let interval = (dur_ns(&iv.interval) / SEC).max(1);
             let phase = (dur_ns(&iv.phase) / SEC).max(0);
-            min = min.min(((ts - phase) / interval + 1) * interval + phase);
+            let n = ((ts - phase) / interval + 1)
+                .saturating_mul(interval)
+                .saturating_add(phase);
+            min = min.min(n);
         }
         if min == i64::MAX { 0 } else { min.saturating_mul(SEC) }
     }
@@ -903,12 +915,21 @@ impl CompiledSpec {
     /// The first time after `after` (Go's GetNextTime), with jitter from `seed`.
     pub fn next_time(&self, seed: &str, after: Nanos) -> NextTime {
         let start = ts_ns(&self.spec.start_time);
-        let mut after = after.max(start - SEC);
+        // Saturating: a start time before 1677 (clamped to i64::MIN) means "already started".
+        let mut after = after.max(start.saturating_sub(SEC));
         let end = self.spec.end_time.as_ref().map(|t| ts_ns(&Some(*t)));
         let past_end =
             |t: Nanos| end.is_some_and(|e| t > e) || Tz::utc().civil(t.div_euclid(SEC)).y > MAX_CALENDAR_YEAR;
         let mut nominal = 0;
+        let mut iterations = 0;
         while nominal == 0 || self.excluded(nominal) {
+            if iterations >= MAX_SPEC_ITERATIONS {
+                return NextTime {
+                    limit_hit: true,
+                    ..Default::default()
+                };
+            }
+            iterations += 1;
             nominal = self.raw_next(after);
             after = nominal;
             if nominal == 0 || past_end(nominal) {
@@ -918,7 +939,7 @@ impl CompiledSpec {
         let mut max_jitter = dur_ns(&self.spec.jitter);
         let following = self.raw_next(nominal);
         if following != 0 {
-            max_jitter = max_jitter.min(following - nominal);
+            max_jitter = max_jitter.min(following.saturating_sub(nominal));
         }
         let max_jitter = max_jitter.max(0);
         let mut bin = go_time_binary(nominal);
@@ -928,7 +949,8 @@ impl CompiledSpec {
         let jitter = ((fp * ms) >> 32) as i64 * 1_000_000;
         NextTime {
             nominal,
-            next: nominal + jitter,
+            next: nominal.saturating_add(jitter),
+            limit_hit: false,
         }
     }
 }
@@ -1090,6 +1112,61 @@ mod tests {
             c.next_time("", at(2024, 11, 3, 5, 30, 0)).next,
             at(2024, 11, 3, 6, 30, 0)
         );
+    }
+
+    #[test]
+    fn over_excluded_spec_gives_up() {
+        let spec = sched_pb::ScheduleSpec {
+            interval: vec![sched_pb::IntervalSpec {
+                interval: Some(ns_dur(SEC)),
+                phase: None,
+            }],
+            exclude_calendar: vec![sched_pb::CalendarSpec {
+                second: "*".into(),
+                minute: "*".into(),
+                hour: "*".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let c = CompiledSpec::new(&spec).unwrap();
+        let t0 = std::time::Instant::now();
+        let n = c.next_time("seed", at(2026, 1, 1, 0, 0, 0));
+        assert!(n.limit_hit && n.next == 0, "{n:?}");
+        assert!(t0.elapsed() < std::time::Duration::from_secs(5), "{:?}", t0.elapsed());
+        // Weekend exclusions on a 1s interval still resolve within the budget.
+        let spec = sched_pb::ScheduleSpec {
+            exclude_calendar: vec![sched_pb::CalendarSpec {
+                second: "*".into(),
+                minute: "*".into(),
+                hour: "*".into(),
+                day_of_week: "sat,sun".into(),
+                ..Default::default()
+            }],
+            ..spec
+        };
+        let c = CompiledSpec::new(&spec).unwrap();
+        // 2024-01-06 00:00 is a Saturday: the next time is Monday 00:00.
+        assert_eq!(c.next_time("", at(2024, 1, 6, 0, 0, 0)).next, at(2024, 1, 8, 0, 0, 0));
+    }
+
+    #[test]
+    fn ancient_times_do_not_overflow() {
+        let spec = sched_pb::ScheduleSpec {
+            interval: vec![sched_pb::IntervalSpec {
+                interval: Some(ns_dur(3600 * SEC)),
+                phase: None,
+            }],
+            start_time: Some(prost_types::Timestamp {
+                seconds: -30_000_000_000, // year ~1019: already started
+                nanos: 0,
+            }),
+            ..Default::default()
+        };
+        let c = CompiledSpec::new(&spec).unwrap();
+        assert_eq!(c.next_time("", at(2024, 1, 1, 0, 30, 0)).next, at(2024, 1, 1, 1, 0, 0));
+        // Searching from the earliest representable time still finds something.
+        assert!(c.next_time("", i64::MIN).next != 0);
     }
 
     #[test]
