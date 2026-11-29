@@ -283,6 +283,7 @@ impl Inner {
                 }),
             );
             ex.s.last_completed_started_id = w.started_id;
+            super::listing::track_build_ids(&mut ex.s, r.worker_version_stamp.as_ref());
         }
         ex.s.wft = None;
         match r.sticky_attributes.as_ref().and_then(|s| {

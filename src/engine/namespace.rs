@@ -350,8 +350,10 @@ impl Inner {
                     )));
                 }
             }
-            cfg.custom_search_attribute_aliases
-                .extend(c.custom_search_attribute_aliases);
+            super::sadefs::upsert_aliases(
+                &mut cfg.custom_search_attribute_aliases,
+                c.custom_search_attribute_aliases,
+            )?;
             // Archival isn't configured on this server: archival fields are accepted and ignored.
         }
         if !r.delete_bad_binary.is_empty() {

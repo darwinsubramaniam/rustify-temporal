@@ -20,6 +20,8 @@ from datetime import timedelta
 from pathlib import Path
 
 from temporalio.api.enums.v1 import EventType
+from temporalio.api.namespace.v1 import NamespaceConfig
+from temporalio.api.workflowservice.v1 import UpdateNamespaceRequest
 from temporalio.client import (
     Client,
     WorkflowExecutionStatus,
@@ -27,6 +29,7 @@ from temporalio.client import (
     WorkflowUpdateFailedError,
     WorkflowUpdateStage,
 )
+from temporalio.common import SearchAttributeKey, SearchAttributePair, TypedSearchAttributes
 from temporalio.exceptions import ActivityError, ApplicationError, TimeoutError as TemporalTimeoutError
 from temporalio.service import RPCError
 from temporalio.worker import Worker
@@ -235,6 +238,29 @@ async def t_describe_list(c: Client):
     assert n.count >= 1, n
     hist = await c.get_workflow_handle(i).fetch_history()
     assert len(hist.events) >= 5
+
+
+async def t_search_attributes(c: Client):
+    await c.workflow_service.update_namespace(
+        UpdateNamespaceRequest(
+            namespace="default",
+            config=NamespaceConfig(custom_search_attribute_aliases={"Keyword02": "E2eColor", "Int02": "E2eSize"}),
+        )
+    )
+    color, size = SearchAttributeKey.for_keyword("E2eColor"), SearchAttributeKey.for_int("E2eSize")
+    i = wid("searchable")
+    attrs = TypedSearchAttributes([SearchAttributePair(color, "red"), SearchAttributePair(size, 3)])
+    await c.execute_workflow(w.HelloWorkflow.run, "x", id=i, task_queue=TQ, search_attributes=attrs)
+    found = [x async for x in c.list_workflows(f"E2eColor = 'red' AND E2eSize BETWEEN 2 AND 5 AND WorkflowId = '{i}'")]
+    assert [x.id for x in found] == [i], found
+    assert found[0].typed_search_attributes.get(color) == "red", found[0].typed_search_attributes
+    n = await c.count_workflows(f"E2eColor STARTS_WITH 're' AND WorkflowId = '{i}' GROUP BY ExecutionStatus")
+    assert n.count == 1 and [g.group_values for g in n.groups] == [["Completed"]], n
+    try:
+        await c.count_workflows("NoSuchAttribute = 1")
+        raise AssertionError("expected an invalid query")
+    except RPCError as e:
+        assert e.message == "invalid query: invalid search attribute: NoSuchAttribute", e.message
 
 
 async def t_unknown_workflow(c: Client):
@@ -483,6 +509,7 @@ TESTS = [
     t_many_activities,
     t_local_activity,
     t_describe_list,
+    t_search_attributes,
     t_unknown_workflow,
     t_execution_timeout,
     t_update,

@@ -265,6 +265,7 @@ impl Inner {
         if tq.is_empty() {
             return Err(invalid("TaskQueue is not set on request."));
         }
+        self.validate_search_attributes(&r.namespace, r.search_attributes.as_ref())?;
         if let Some(rid) = self.current.get(&(r.namespace.clone(), r.workflow_id.clone())).cloned() {
             let key = (r.namespace.clone(), rid.clone());
             if self.ensure_loaded(&key)? {
@@ -733,12 +734,9 @@ impl Inner {
         if c.header.is_some() {
             p.header = c.header.clone();
         }
-        if c.memo.is_some() {
-            p.memo = c.memo.clone();
-        }
-        if c.search_attributes.is_some() {
-            p.search_attributes = c.search_attributes.clone();
-        }
+        // Like the Go server, the new run's memo and search attributes are the command's only.
+        p.memo = c.memo.clone();
+        p.search_attributes = c.search_attributes.clone();
         p.initiator = if c.initiator == 0 {
             enums::ContinueAsNewInitiator::Workflow as i32
         } else {

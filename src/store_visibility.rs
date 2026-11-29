@@ -1,0 +1,343 @@
+//! The visibility table: one row per run, laid out like the Go server's SQLite
+//! `executions_visibility` (timestamps as text, search attributes as JSON by field name,
+//! full-text tables for Text and KeywordList fields), so visibility queries compiled by
+//! [`crate::engine::vquery`] behave as they do there. Keyword lists are kept as JSON arrays with
+//! a case-folded copy for matching, which gives the Go store's full-text matching of whole items
+//! without a full-text index to maintain for every run.
+
+use std::collections::HashMap;
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
+
+use anyhow::Result;
+use rusqlite::{Connection, OptionalExtension, Row, params};
+
+use super::Store;
+
+/// Text fields with a full-text index (Go's `executions_visibility_fts_text`).
+pub const TEXT_FIELDS: &[&str] = &["Text01", "Text02", "Text03"];
+
+/// One run's visibility record.
+#[derive(Clone, Debug, Default, Hash, PartialEq)]
+pub struct VisRow {
+    pub namespace: String,
+    pub run_id: String,
+    pub workflow_id: String,
+    pub workflow_type: String,
+    pub task_queue: String,
+    pub status: i32,
+    pub start_time: String,
+    pub execution_time: String,
+    pub close_time: Option<String>,
+    pub history_length: Option<i64>,
+    pub history_size_bytes: Option<i64>,
+    pub execution_duration: Option<i64>,
+    pub state_transition_count: Option<i64>,
+    pub parent_workflow_id: Option<String>,
+    pub parent_run_id: Option<String>,
+    pub root_workflow_id: String,
+    pub root_run_id: String,
+    /// JSON object of search attribute values by field name.
+    pub search_attributes: Option<String>,
+    /// The run's memo (encoded `Memo`).
+    pub memo: Vec<u8>,
+}
+
+/// Where a page of a visibility listing ends (the Go SQL store's page token).
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug)]
+pub struct PageToken {
+    #[serde(rename = "CloseTime")]
+    pub close_time: String,
+    #[serde(rename = "StartTime")]
+    pub start_time: String,
+    #[serde(rename = "RunID")]
+    pub run_id: String,
+    /// What NOW() stood for when the listing started (Unix nanoseconds).
+    #[serde(rename = "QueryTime")]
+    pub query_time: i128,
+}
+
+const COLUMNS: &str = "namespace, run_id, workflow_id, workflow_type_name, task_queue, status, start_time, \
+     execution_time, close_time, history_length, history_size_bytes, execution_duration, state_transition_count, \
+     parent_workflow_id, parent_run_id, root_workflow_id, root_run_id, search_attributes, memo";
+
+const CLOSE_ORDER: &str = "COALESCE(close_time, '9999-12-31 23:59:59+00:00')";
+
+pub fn create(conn: &Connection) -> Result<()> {
+    conn.execute_batch(&format!(
+        "CREATE TABLE IF NOT EXISTS executions_visibility (
+            namespace              TEXT NOT NULL,
+            run_id                 TEXT NOT NULL,
+            workflow_id            TEXT NOT NULL,
+            workflow_type_name     TEXT NOT NULL,
+            task_queue             TEXT NOT NULL DEFAULT '',
+            status                 INTEGER NOT NULL,
+            start_time             TEXT NOT NULL,
+            execution_time         TEXT NOT NULL,
+            close_time             TEXT NULL,
+            history_length         INTEGER NULL,
+            history_size_bytes     INTEGER NULL,
+            execution_duration     INTEGER NULL,
+            state_transition_count INTEGER NULL,
+            parent_workflow_id     TEXT NULL,
+            parent_run_id          TEXT NULL,
+            root_workflow_id       TEXT NOT NULL DEFAULT '',
+            root_run_id            TEXT NOT NULL DEFAULT '',
+            search_attributes      TEXT NULL,
+            memo                   BLOB NULL,
+            PRIMARY KEY (namespace, run_id)
+         );
+         CREATE INDEX IF NOT EXISTS executions_visibility_default
+            ON executions_visibility (namespace, ({CLOSE_ORDER}) DESC, start_time DESC, run_id);
+         CREATE VIRTUAL TABLE IF NOT EXISTS executions_visibility_fts_text USING fts5 (
+            {},
+            tokenize=\"unicode61 remove_diacritics 2\"
+         );",
+        TEXT_FIELDS.join(", "),
+    ))?;
+    Ok(())
+}
+
+fn row_hash(r: &VisRow) -> u64 {
+    let mut h = DefaultHasher::new();
+    r.hash(&mut h);
+    h.finish()
+}
+
+/// What was last written for a run: the record's hash, and whether it had Text values (in the
+/// full-text table).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Seen {
+    hash: u64,
+    text: bool,
+}
+
+type RunKey = (String, String);
+
+/// Whether a record's search attribute JSON has Text values (which go to the full-text table).
+fn has_text(search_attributes: Option<&str>) -> bool {
+    search_attributes.is_some_and(|j| TEXT_FIELDS.iter().any(|f| j.contains(&format!("\"{f}\":"))))
+}
+
+/// Write the records that changed since they were last written, in `tx`. Returns what to
+/// remember about them once the transaction commits.
+pub fn write_rows(
+    tx: &rusqlite::Transaction<'_>,
+    rows: &[VisRow],
+    seen: &HashMap<RunKey, Seen>,
+) -> Result<Vec<(RunKey, Option<Seen>)>> {
+    let mut out = Vec::new();
+    for r in rows {
+        let key = (r.namespace.clone(), r.run_id.clone());
+        let hash = row_hash(r);
+        let prev = seen.get(&key).copied();
+        if prev.is_some_and(|p| p.hash == hash) {
+            continue;
+        }
+        let mut up = tx.prepare_cached(&format!(
+            "INSERT INTO executions_visibility ({COLUMNS}) VALUES
+                (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)
+             ON CONFLICT(namespace, run_id) DO UPDATE SET workflow_id = excluded.workflow_id,
+                workflow_type_name = excluded.workflow_type_name, task_queue = excluded.task_queue,
+                status = excluded.status, start_time = excluded.start_time,
+                execution_time = excluded.execution_time, close_time = excluded.close_time,
+                history_length = excluded.history_length, history_size_bytes = excluded.history_size_bytes,
+                execution_duration = excluded.execution_duration,
+                state_transition_count = excluded.state_transition_count,
+                parent_workflow_id = excluded.parent_workflow_id, parent_run_id = excluded.parent_run_id,
+                root_workflow_id = excluded.root_workflow_id, root_run_id = excluded.root_run_id,
+                search_attributes = excluded.search_attributes, memo = excluded.memo
+             RETURNING rowid"
+        ))?;
+        let rowid: i64 = up.query_row(
+            params![
+                r.namespace,
+                r.run_id,
+                r.workflow_id,
+                r.workflow_type,
+                r.task_queue,
+                r.status,
+                r.start_time,
+                r.execution_time,
+                r.close_time,
+                r.history_length,
+                r.history_size_bytes,
+                r.execution_duration,
+                r.state_transition_count,
+                r.parent_workflow_id,
+                r.parent_run_id,
+                r.root_workflow_id,
+                r.root_run_id,
+                r.search_attributes,
+                r.memo,
+            ],
+            |x| x.get(0),
+        )?;
+        let text = has_text(r.search_attributes.as_deref());
+        let had_text = match prev {
+            Some(p) => p.text,
+            // Not written by this process: look at the index (nothing there for a new run).
+            None => tx
+                .prepare_cached("SELECT 1 FROM executions_visibility_fts_text WHERE rowid = ?1")?
+                .exists(params![rowid])?,
+        };
+        if had_text {
+            tx.prepare_cached("DELETE FROM executions_visibility_fts_text WHERE rowid = ?1")?
+                .execute(params![rowid])?;
+        }
+        if text {
+            tx.prepare_cached(&fts_insert_sql("executions_visibility_fts_text", TEXT_FIELDS))?
+                .execute(params![rowid])?;
+        }
+        // Closed runs rarely change again: don't keep their hash around.
+        let remember = r.close_time.is_none().then_some(Seen { hash, text });
+        out.push((key, remember));
+    }
+    Ok(out)
+}
+
+fn read_row(r: &Row<'_>) -> rusqlite::Result<VisRow> {
+    Ok(VisRow {
+        namespace: r.get(0)?,
+        run_id: r.get(1)?,
+        workflow_id: r.get(2)?,
+        workflow_type: r.get(3)?,
+        task_queue: r.get(4)?,
+        status: r.get(5)?,
+        start_time: r.get(6)?,
+        execution_time: r.get(7)?,
+        close_time: r.get(8)?,
+        history_length: r.get(9)?,
+        history_size_bytes: r.get(10)?,
+        execution_duration: r.get(11)?,
+        state_transition_count: r.get(12)?,
+        parent_workflow_id: r.get(13)?,
+        parent_run_id: r.get(14)?,
+        root_workflow_id: r.get(15)?,
+        root_run_id: r.get(16)?,
+        search_attributes: r.get(17)?,
+        memo: r.get::<_, Option<Vec<u8>>>(18)?.unwrap_or_default(),
+    })
+}
+
+fn fts_insert_sql(table: &str, fields: &[&str]) -> String {
+    let values: Vec<String> = fields
+        .iter()
+        .map(|f| format!("JSON_EXTRACT(search_attributes, '$.{f}')"))
+        .collect();
+    format!(
+        "INSERT INTO {table} (rowid, {}) SELECT rowid, {} FROM executions_visibility WHERE rowid = ?1",
+        fields.join(", "),
+        values.join(", ")
+    )
+}
+
+impl Store {
+    /// Write visibility records in their own transaction; records that didn't change since
+    /// they were last written are skipped.
+    pub fn save_visibility(&mut self, rows: &[VisRow]) -> Result<()> {
+        let tx = self.conn.transaction()?;
+        let done = write_rows(&tx, rows, &self.vis_seen)?;
+        tx.commit()?;
+        self.remember_visibility(done);
+        Ok(())
+    }
+
+    /// Visibility records to write with the next [`Store::save`], in the same transaction.
+    pub fn stage_visibility(&mut self, rows: Vec<VisRow>) {
+        self.vis_staged = rows;
+    }
+
+    pub(super) fn remember_visibility(&mut self, done: Vec<(RunKey, Option<Seen>)>) {
+        for (key, seen) in done {
+            match seen {
+                Some(s) => self.vis_seen.insert(key, s),
+                None => self.vis_seen.remove(&key),
+            };
+        }
+    }
+
+    /// Remove a run's visibility record.
+    pub(super) fn delete_visibility(tx: &rusqlite::Transaction<'_>, ns: &str, run_id: &str) -> Result<()> {
+        let rowid: Option<i64> = tx
+            .query_row(
+                "SELECT rowid FROM executions_visibility WHERE namespace = ?1 AND run_id = ?2",
+                params![ns, run_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if let Some(rowid) = rowid {
+            tx.execute(
+                "DELETE FROM executions_visibility_fts_text WHERE rowid = ?1",
+                params![rowid],
+            )?;
+            tx.execute("DELETE FROM executions_visibility WHERE rowid = ?1", params![rowid])?;
+        }
+        Ok(())
+    }
+
+    /// The root run recorded for a run (its own id for a top-level run).
+    pub fn visibility_root(&self, ns: &str, run_id: &str) -> Result<Option<(String, String)>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT root_workflow_id, root_run_id FROM executions_visibility WHERE namespace = ?1 AND run_id = ?2",
+                params![ns, run_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?)
+    }
+
+    /// Runs whose visibility record is missing (saved before the table existed) or behind
+    /// (a crash between saving the run and its record).
+    pub fn runs_without_visibility(&self) -> Result<Vec<(String, String)>> {
+        let mut st = self.conn.prepare(
+            "SELECT e.namespace, e.run_id FROM executions e
+             LEFT JOIN executions_visibility v ON v.namespace = e.namespace AND v.run_id = e.run_id
+             WHERE v.run_id IS NULL OR v.status != e.status",
+        )?;
+        let rows = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        Ok(rows.collect::<Result<Vec<_>, _>>()?)
+    }
+
+    /// One page of runs matching `cond` (compiled by `vquery`), newest close time first, then
+    /// newest start time, then run id, continuing after `after`.
+    pub fn visibility_page(&self, ns: &str, cond: &str, limit: i64, after: Option<&PageToken>) -> Result<Vec<VisRow>> {
+        let mut sql = format!("SELECT {COLUMNS} FROM executions_visibility WHERE namespace = ?1 AND ({cond})");
+        if after.is_some() {
+            sql.push_str(&format!(
+                " AND (({CLOSE_ORDER} = ?2 AND start_time = ?3 AND run_id > ?4) OR ({CLOSE_ORDER} = ?2 AND start_time < ?3) OR {CLOSE_ORDER} < ?2)"
+            ));
+        }
+        sql.push_str(&format!(
+            " ORDER BY {CLOSE_ORDER} DESC, start_time DESC, run_id LIMIT {limit}"
+        ));
+        let mut st = self.conn.prepare(&sql)?;
+        let rows = match after {
+            Some(t) => st.query_map(params![ns, t.close_time, t.start_time, t.run_id], read_row)?,
+            None => st.query_map(params![ns], read_row)?,
+        };
+        Ok(rows.collect::<Result<Vec<_>, _>>()?)
+    }
+
+    /// How many runs match `cond`.
+    pub fn visibility_count(&self, ns: &str, cond: &str) -> Result<i64> {
+        let sql = format!("SELECT COUNT(*) FROM executions_visibility WHERE namespace = ?1 AND ({cond})");
+        Ok(self.conn.query_row(&sql, params![ns], |r| r.get(0))?)
+    }
+
+    /// Counts of runs matching `cond`, grouped by the SQL expression `group`.
+    pub fn visibility_count_groups(
+        &self,
+        ns: &str,
+        cond: &str,
+        group: &str,
+    ) -> Result<Vec<(rusqlite::types::Value, i64)>> {
+        let sql = format!(
+            "SELECT {group}, COUNT(*) FROM executions_visibility WHERE namespace = ?1 AND ({cond}) GROUP BY {group}"
+        );
+        let mut st = self.conn.prepare(&sql)?;
+        let rows = st.query_map(params![ns], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        Ok(rows.collect::<Result<Vec<_>, _>>()?)
+    }
+}

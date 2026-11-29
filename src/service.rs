@@ -6,6 +6,7 @@ use std::time::Duration as StdDuration;
 use tonic::{Request, Response, Status};
 
 use crate::engine::activity::ActEnd;
+use crate::engine::listing;
 use crate::engine::matching::PollerMeta;
 use crate::engine::namespace::{ALLOW_DEFAULT, ALLOW_START};
 use crate::engine::update::{Reached, UPDATE_LONG_POLL_MS, wait_stage};
@@ -972,16 +973,87 @@ impl WorkflowService for Svc {
         }))
     }
 
+    async fn scan_workflow_executions(
+        &self,
+        r: Request<wsv1::ScanWorkflowExecutionsRequest>,
+    ) -> Res<wsv1::ScanWorkflowExecutionsResponse> {
+        let r = r.into_inner();
+        self.check_ns(&r.namespace, ALLOW_DEFAULT)?;
+        let (executions, next_page_token) =
+            self.engine
+                .lock()
+                .list(&r.namespace, &r.query, r.page_size, &r.next_page_token)?;
+        Ok(Response::new(wsv1::ScanWorkflowExecutionsResponse {
+            executions,
+            next_page_token,
+        }))
+    }
+
+    async fn list_open_workflow_executions(
+        &self,
+        r: Request<wsv1::ListOpenWorkflowExecutionsRequest>,
+    ) -> Res<wsv1::ListOpenWorkflowExecutionsResponse> {
+        let r = r.into_inner();
+        self.check_ns(&r.namespace, ALLOW_DEFAULT)?;
+        let query = listing::open_query(&r)?;
+        let (executions, next_page_token) =
+            self.engine
+                .lock()
+                .list(&r.namespace, &query, r.maximum_page_size, &r.next_page_token)?;
+        Ok(Response::new(wsv1::ListOpenWorkflowExecutionsResponse {
+            executions,
+            next_page_token,
+        }))
+    }
+
+    async fn list_closed_workflow_executions(
+        &self,
+        r: Request<wsv1::ListClosedWorkflowExecutionsRequest>,
+    ) -> Res<wsv1::ListClosedWorkflowExecutionsResponse> {
+        let r = r.into_inner();
+        self.check_ns(&r.namespace, ALLOW_DEFAULT)?;
+        let query = listing::closed_query(&r)?;
+        let (executions, next_page_token) =
+            self.engine
+                .lock()
+                .list(&r.namespace, &query, r.maximum_page_size, &r.next_page_token)?;
+        Ok(Response::new(wsv1::ListClosedWorkflowExecutionsResponse {
+            executions,
+            next_page_token,
+        }))
+    }
+
+    async fn list_archived_workflow_executions(
+        &self,
+        r: Request<wsv1::ListArchivedWorkflowExecutionsRequest>,
+    ) -> Res<wsv1::ListArchivedWorkflowExecutionsResponse> {
+        let r = r.into_inner();
+        if r.page_size > listing::MAX_ARCHIVED_PAGE_SIZE {
+            return Err(invalid(format!(
+                "PageSize is larger than allowed {}.",
+                listing::MAX_ARCHIVED_PAGE_SIZE
+            )));
+        }
+        self.check_ns(&r.namespace, ALLOW_DEFAULT)?;
+        // Archival is never enabled for a namespace on this server.
+        Err(invalid("Namespace is not configured for visibility archival."))
+    }
+
     async fn count_workflow_executions(
         &self,
         r: Request<wsv1::CountWorkflowExecutionsRequest>,
     ) -> Res<wsv1::CountWorkflowExecutionsResponse> {
         let r = r.into_inner();
         self.check_ns(&r.namespace, ALLOW_DEFAULT)?;
-        let count = self.engine.lock().count(&r.namespace, &r.query)?;
-        Ok(Response::new(wsv1::CountWorkflowExecutionsResponse {
-            count,
-            groups: vec![],
+        Ok(Response::new(self.engine.lock().count(&r.namespace, &r.query)?))
+    }
+
+    async fn get_search_attributes(
+        &self,
+        _r: Request<wsv1::GetSearchAttributesRequest>,
+    ) -> Res<wsv1::GetSearchAttributesResponse> {
+        Ok(Response::new(wsv1::GetSearchAttributesResponse {
+            keys: listing::search_attribute_keys(),
         }))
     }
 

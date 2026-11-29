@@ -4,16 +4,19 @@
 
 pub mod activity;
 pub mod events;
+pub mod listing;
 pub mod matching;
 pub mod namespace;
 mod query;
 mod replay;
 mod reset;
+pub mod sadefs;
 pub mod schedule;
 mod schedule_spec;
 mod timers;
 pub mod update;
 pub mod visibility;
+pub mod vquery;
 mod wft;
 pub mod workers;
 mod workflow;
@@ -352,6 +355,7 @@ impl Inner {
         }
         self.load_schedules()?;
         let _ = self.commit();
+        self.backfill_visibility()?;
         Ok(())
     }
 
@@ -616,6 +620,7 @@ impl Inner {
                 snapshots.push((k.clone(), ex.saved_events, is_current));
             }
         }
+        self.stage_visibility(snapshots.iter().map(|(k, _, _)| k));
         let items: Vec<SaveItem<'_>> = snapshots
             .iter()
             .map(|(k, saved, is_current)| {
