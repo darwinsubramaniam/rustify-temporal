@@ -121,3 +121,5 @@ jobs:
         run: TEMPORAL_SRC="$GITHUB_WORKSPACE/.ci/temporal" ./scripts/namespace-parity.sh e2e/update_parity.py
       - name: Running workflows - same steps on the Go server and rustify-temporal
         run: TEMPORAL_SRC="$GITHUB_WORKSPACE/.ci/temporal" ./scripts/namespace-parity.sh e2e/running_parity.py
+      - name: Schedules - same steps on the Go server and rustify-temporal
+        run: TEMPORAL_SRC="$GITHUB_WORKSPACE/.ci/temporal" ./scripts/namespace-parity.sh e2e/schedule_parity.py

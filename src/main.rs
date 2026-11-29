@@ -107,6 +107,7 @@ async fn main() -> anyhow::Result<()> {
         }
     }
     tokio::spawn(Arc::clone(&engine).run_timers());
+    tokio::spawn(Arc::clone(&engine).run_schedules());
 
     let (health_reporter, health_service) = tonic_health::server::health_reporter();
     health_reporter

@@ -363,6 +363,68 @@ async def t_history_pages(c: Client):
     assert paged == full == list(range(1, len(full) + 1)), (paged, full)
 
 
+async def t_schedule(c: Client):
+    from datetime import datetime, timezone
+
+    from temporalio.client import (
+        Schedule,
+        ScheduleActionStartWorkflow,
+        ScheduleBackfill,
+        ScheduleIntervalSpec,
+        ScheduleOverlapPolicy,
+        ScheduleSpec,
+        ScheduleUpdate,
+    )
+
+    sid = wid("schedule")
+    h = await c.create_schedule(
+        sid,
+        Schedule(
+            action=ScheduleActionStartWorkflow(w.HelloWorkflow.run, "schedule", id=wid("scheduled"), task_queue=TQ),
+            spec=ScheduleSpec(intervals=[ScheduleIntervalSpec(every=timedelta(seconds=1))]),
+        ),
+    )
+    for _ in range(100):
+        d = await h.describe()
+        if d.info.num_actions >= 2 and d.info.recent_actions[0].action.workflow_id:
+            break
+        await asyncio.sleep(0.1)
+    assert d.info.num_actions >= 2, d.info
+    first = d.info.recent_actions[0].action
+    r = await c.get_workflow_handle(first.workflow_id, run_id=first.first_execution_run_id).result()
+    assert r == "Hello, schedule!", r
+    await h.pause(note="hold")
+    d = await h.describe()
+    assert d.schedule.state.paused and d.schedule.state.note == "hold", d.schedule.state
+    n = d.info.num_actions
+    t0 = datetime(2024, 1, 1, tzinfo=timezone.utc)
+    await h.backfill(
+        ScheduleBackfill(start_at=t0, end_at=t0 + timedelta(seconds=2), overlap=ScheduleOverlapPolicy.ALLOW_ALL)
+    )
+    await h.trigger(overlap=ScheduleOverlapPolicy.ALLOW_ALL)
+    for _ in range(50):
+        if (await h.describe()).info.num_actions >= n + 4:
+            break
+        await asyncio.sleep(0.1)
+    assert (await h.describe()).info.num_actions == n + 4
+
+    def to_daily(inp):
+        inp.description.schedule.spec = ScheduleSpec(cron_expressions=["0 12 * * *"])
+        return ScheduleUpdate(schedule=inp.description.schedule)
+
+    await h.update(to_daily)
+    d = await h.describe()
+    assert all(t.hour == 12 and t.minute == 0 for t in d.info.next_action_times), d.info.next_action_times
+    ids = [e.id async for e in await c.list_schedules()]
+    assert sid in ids, ids
+    await h.delete()
+    try:
+        await h.describe()
+        raise AssertionError("expected not found")
+    except RPCError as e:
+        assert "not found" in e.message, e.message
+
+
 TESTS = [
     t_hello,
     t_activity_retry,
@@ -391,6 +453,7 @@ TESTS = [
     t_reset,
     t_delete,
     t_history_pages,
+    t_schedule,
 ]
 
 

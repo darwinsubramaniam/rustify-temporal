@@ -232,6 +232,34 @@ func main() {
 	}
 	all = check("update-with-start", err, uwsGot == 7 && uwsFinal == 7, []int{uwsGot, uwsFinal}) && all
 
+	// Schedules: a paused schedule, triggered once; the started workflow runs to completion.
+	sh, err := c.ScheduleClient().Create(ctx, client.ScheduleOptions{
+		ID:     id("go-schedule"),
+		Spec:   client.ScheduleSpec{Intervals: []client.ScheduleIntervalSpec{{Every: time.Hour}}},
+		Paused: true,
+		Action: &client.ScheduleWorkflowAction{ID: id("go-scheduled"), Workflow: GreetingWorkflow, Args: []any{"schedule"}, TaskQueue: tq},
+	})
+	var sched string
+	var desc *client.ScheduleDescription
+	if err == nil {
+		err = sh.Trigger(ctx, client.ScheduleTriggerOptions{Overlap: enumspb.SCHEDULE_OVERLAP_POLICY_ALLOW_ALL})
+	}
+	for i := 0; i < 50 && err == nil; i++ {
+		desc, err = sh.Describe(ctx)
+		if err == nil && len(desc.Info.RecentActions) > 0 {
+			break
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	if err == nil && desc != nil && len(desc.Info.RecentActions) > 0 {
+		started := desc.Info.RecentActions[0].StartWorkflowResult
+		err = c.GetWorkflow(ctx, started.WorkflowID, started.FirstExecutionRunID).Get(ctx, &sched)
+	}
+	if err == nil {
+		err = sh.Delete(ctx)
+	}
+	all = check("schedule", err, sched == "Hello, schedule!" && desc.Schedule.State.Paused, sched) && all
+
 	if !all {
 		os.Exit(1)
 	}

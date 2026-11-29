@@ -310,7 +310,7 @@ impl WorkflowService for Svc {
                 signal_and_query_header: true,
                 internal_error_differentiation: true,
                 activity_failure_include_heartbeat: true,
-                supports_schedules: false,
+                supports_schedules: true,
                 encoded_failure_attributes: true,
                 build_id_based_versioning: false,
                 upsert_memo: true,
@@ -963,6 +963,67 @@ impl WorkflowService for Svc {
             count,
             groups: vec![],
         }))
+    }
+
+    // ---------------- schedules ----------------
+
+    async fn create_schedule(&self, r: Request<wsv1::CreateScheduleRequest>) -> Res<wsv1::CreateScheduleResponse> {
+        let r = r.into_inner();
+        self.check_ns(&r.namespace, ALLOW_DEFAULT)?;
+        Ok(Response::new(self.engine.op(|i| i.create_schedule(r))?))
+    }
+
+    async fn describe_schedule(
+        &self,
+        r: Request<wsv1::DescribeScheduleRequest>,
+    ) -> Res<wsv1::DescribeScheduleResponse> {
+        let r = r.into_inner();
+        self.check_ns(&r.namespace, ALLOW_DEFAULT)?;
+        Ok(Response::new(
+            self.engine.op(|i| i.describe_schedule(&r.namespace, &r.schedule_id))?,
+        ))
+    }
+
+    async fn update_schedule(&self, r: Request<wsv1::UpdateScheduleRequest>) -> Res<wsv1::UpdateScheduleResponse> {
+        let r = r.into_inner();
+        self.check_ns(&r.namespace, ALLOW_DEFAULT)?;
+        self.engine.op(|i| i.update_schedule(r))?;
+        Ok(Response::new(wsv1::UpdateScheduleResponse::default()))
+    }
+
+    async fn patch_schedule(&self, r: Request<wsv1::PatchScheduleRequest>) -> Res<wsv1::PatchScheduleResponse> {
+        let r = r.into_inner();
+        self.check_ns(&r.namespace, ALLOW_DEFAULT)?;
+        self.engine.op(|i| i.patch_schedule(r))?;
+        Ok(Response::new(wsv1::PatchScheduleResponse::default()))
+    }
+
+    async fn delete_schedule(&self, r: Request<wsv1::DeleteScheduleRequest>) -> Res<wsv1::DeleteScheduleResponse> {
+        let r = r.into_inner();
+        self.check_ns(&r.namespace, ALLOW_DEFAULT)?;
+        self.engine.op(|i| i.delete_schedule(&r.namespace, &r.schedule_id))?;
+        Ok(Response::new(wsv1::DeleteScheduleResponse::default()))
+    }
+
+    async fn list_schedule_matching_times(
+        &self,
+        r: Request<wsv1::ListScheduleMatchingTimesRequest>,
+    ) -> Res<wsv1::ListScheduleMatchingTimesResponse> {
+        let r = r.into_inner();
+        self.check_ns(&r.namespace, ALLOW_DEFAULT)?;
+        Ok(Response::new(self.engine.lock().list_schedule_matching_times(&r)?))
+    }
+
+    async fn list_schedules(&self, r: Request<wsv1::ListSchedulesRequest>) -> Res<wsv1::ListSchedulesResponse> {
+        let r = r.into_inner();
+        self.check_ns(&r.namespace, ALLOW_DEFAULT)?;
+        Ok(Response::new(self.engine.lock().list_schedules(&r)?))
+    }
+
+    async fn count_schedules(&self, r: Request<wsv1::CountSchedulesRequest>) -> Res<wsv1::CountSchedulesResponse> {
+        let r = r.into_inner();
+        self.check_ns(&r.namespace, ALLOW_DEFAULT)?;
+        Ok(Response::new(self.engine.lock().count_schedules(&r)?))
     }
 
     // ---------------- workflow tasks ----------------

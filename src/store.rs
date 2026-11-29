@@ -69,6 +69,12 @@ impl Store {
                 workflow_id TEXT NOT NULL,
                 run_id      TEXT NOT NULL,
                 PRIMARY KEY (namespace, workflow_id)
+             );
+             CREATE TABLE IF NOT EXISTS schedules (
+                namespace   TEXT NOT NULL,
+                schedule_id TEXT NOT NULL,
+                data        BLOB NOT NULL,
+                PRIMARY KEY (namespace, schedule_id)
              );",
         )?;
         Ok(Store { conn })
@@ -85,6 +91,24 @@ impl Store {
             "INSERT INTO namespaces(name, id, data) VALUES (?1, ?2, ?3)
              ON CONFLICT(name) DO UPDATE SET id = excluded.id, data = excluded.data",
             params![name, id, data],
+        )?;
+        Ok(())
+    }
+
+    /// Every schedule (namespace, schedule id, saved record).
+    pub fn load_schedules(&self) -> Result<Vec<(String, String, Vec<u8>)>> {
+        let mut st = self
+            .conn
+            .prepare("SELECT namespace, schedule_id, data FROM schedules")?;
+        let rows = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+        Ok(rows.collect::<Result<Vec<_>, _>>()?)
+    }
+
+    pub fn save_schedule(&self, ns: &str, id: &str, data: &[u8]) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO schedules(namespace, schedule_id, data) VALUES (?1, ?2, ?3)
+             ON CONFLICT(namespace, schedule_id) DO UPDATE SET data = excluded.data",
+            params![ns, id, data],
         )?;
         Ok(())
     }
