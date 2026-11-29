@@ -103,7 +103,9 @@ class Sched:
 
     def norm(self, s: str) -> str:
         # Go's protobuf errors use a space or a non-breaking space after "proto:", per build.
+        # Its text output also puts one or two spaces between fields, per build.
         s = s.replace(self.id, "<sid>").replace(NS, "<ns>").replace("proto:\u00a0", "proto: ")
+        s = re.sub(r" {2,}", " ", s)
         return re.sub(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}", "<uuid>", s)
 
     def action(self, **kw) -> ScheduleAction:

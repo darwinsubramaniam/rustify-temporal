@@ -44,5 +44,8 @@ for k in go:
     same += g == r
     print(f"{k[:59]:<60} {g[:39]:<40} {r[:39]:<40} {mark}")
 print(f"\n{same}/{len(go)} steps behave the same")
+for k in go:
+    if json.dumps(go[k]) != json.dumps(rs.get(k)):
+        print(f"\nDIFFERENT: {k}\n  Go server: {json.dumps(go[k])}\n  rustify:   {json.dumps(rs.get(k))}")
 sys.exit(0 if same == len(go) else 1)
 EOF
