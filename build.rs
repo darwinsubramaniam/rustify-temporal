@@ -22,6 +22,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 "proto/temporal/api/errordetails/v1/message.proto",
                 // The Go server's internal admin API (tdbg, `temporal operator` admin commands).
                 "proto/internal/temporal/server/api/adminservice/v1/service.proto",
+                // The Go scheduler's saved state (schedules are stored in this shape).
+                "proto/internal/temporal/server/api/schedule/v1/message.proto",
             ],
             &["proto", "proto/internal"],
         )?;

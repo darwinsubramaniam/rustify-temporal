@@ -40,13 +40,17 @@ PARTIAL = {
     "PollActivityTaskQueue": "No worker versioning, rate limiting or poller autoscaling hints.",
     "RecordActivityTaskHeartbeat": "Never reports activity paused or reset (those features are missing).",
     "RecordActivityTaskHeartbeatById": "Same as RecordActivityTaskHeartbeat.",
-    "GetSystemInfo": "Reports the capabilities this server has (no schedules, Nexus, eager start, versioning).",
+    "GetSystemInfo": "Reports the capabilities this server has (no Nexus, eager start, versioning).",
     "GetClusterInfo": "Fixed single-cluster answer.",
     "ResetWorkflowExecution": "Matches the Go server (137-step check): reset points, failed task, re-applied signals, updates, options and child results, request-id dedupe, exclude types, post-reset options. Children still running report to the old run.",
     "UpdateWorkflowExecutionOptions": "Priority, with the Go server's mask merging and checks. Versioning overrides are refused (worker versioning is missing); time skipping is off, as on the Go server by default.",
     "PauseWorkflowExecution": "Answers like a Go server with workflow pause turned off (its default).",
     "UnpauseWorkflowExecution": "Answers like a Go server with workflow pause turned off (its default): no workflow is ever paused.",
     "UpdateWorkflowExecution": "Matches the Go server (101-step check): accept/reject/complete, speculative tasks, wait stages, limits, aborts on close. No completion callbacks (a Nexus feature).",
+    "CreateSchedule": "Matches the Go server (224-step check): validation, canonical specs, request-id dedupe, initial patch. Search attributes are kept but not checked against registered ones (custom search attributes are a missing area); the scheduler is not visible as a `temporal-sys-scheduler:` workflow.",
+    "UpdateSchedule": "Matches the Go server (224-step check): conflict tokens, policy and spec changes, memo updates refused as for workflow-backed schedules. Search attributes are not checked against registered ones.",
+    "ListSchedules": "Filters on ScheduleId and TemporalSchedulePaused (= / !=, AND, OR, parentheses), paging; no custom search attributes.",
+    "CountSchedules": "Same filters as ListSchedules; no GROUP BY.",
     "ShutdownWorker": "Accepted and ignored.",
     "RecordWorkerHeartbeat": "Accepted and ignored (worker list not kept).",
 }
@@ -65,6 +69,10 @@ NOTES = {
     "DeleteWorkflowExecution": "Running runs are terminated first. Closed runs are removed right away (the Go server takes about 30 s).",
     "ExecuteMultiOperation": "Update-with-start, matching the Go server (137-step check): start or reuse, answers from history, per-operation errors.",
     "PollWorkflowExecutionUpdate": "Matches the Go server (101-step check).",
+    "DescribeSchedule": "Matches the Go server (224-step check): canonical spec, policies with defaults, recent and future actions, running workflows checked live, conflict token.",
+    "PatchSchedule": "Trigger (fixed or current time), backfills (ten per pass), pause and unpause, as on the Go server (224-step check).",
+    "DeleteSchedule": "The started workflows keep running; the id can be reused. Matches the Go server (224-step check).",
+    "ListScheduleMatchingTimes": "Calendars, cron strings, intervals, time zones and DST, exclusions, start/end times and the Go server's deterministic jitter (224-step check). A search past 200,000 excluded times stops with Go's spec-limit error (Go's own limit is off by default).",
 }
 
 GROUPS = [
@@ -142,8 +150,10 @@ if admin:
 p("")
 p("Behaviour is checked step by step against the Go server with `scripts/namespace-parity.sh`:")
 p("namespaces (38 steps), workflow tasks (`e2e/wft_parity.py`, 67 steps), workflow updates")
-p("(`e2e/update_parity.py`, 101 steps) and running workflows (`e2e/running_parity.py`, 137 steps:")
-p("history paging, delete, update-with-start, options, pause, reset), all identical. Deprecated")
+p("(`e2e/update_parity.py`, 101 steps), running workflows (`e2e/running_parity.py`, 137 steps:")
+p("history paging, delete, update-with-start, options, pause, reset) and schedules")
+p("(`e2e/schedule_parity.py`, 224 steps: specs, triggers, backfills, overlap policies, pause,")
+p("remaining actions, results, list), all identical. Deprecated")
 p("namespaces refuse new workflows, deleted ones refuse everything but describe and list.\n")
 p("Everything a worker needs to run workflows (start, workflow and activity tasks, timers, signals,")
 p("queries, updates, children, continue-as-new, retries, cancel, terminate, history) is in the ✅ and 🟡 rows.\n")

@@ -923,6 +923,9 @@ async def main(addr: str) -> None:
         else:
             for k, v in res.items():
                 out[f"{name} / {k}"] = v
+    # Go's protobuf errors put a space or a non-breaking space after "proto:", depending on the
+    # build, and one or two spaces between fields in its text output; compare them alike.
+    out = json.loads(re.sub(r" {2,}", " ", json.dumps(out).replace("proto:\\u00a0", "proto: ")))
     print(json.dumps(out, indent=1))
 
 

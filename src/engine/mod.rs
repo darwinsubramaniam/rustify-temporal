@@ -8,6 +8,8 @@ pub mod namespace;
 mod query;
 mod replay;
 mod reset;
+pub mod schedule;
+mod schedule_spec;
 mod timers;
 pub mod update;
 pub mod visibility;
@@ -240,6 +242,9 @@ pub struct Inner {
     /// Set while a workflow task completion runs its commands: a run it closes aborts its
     /// updates only once all the task's update messages were handled.
     pub defer_update_abort: bool,
+    /// Schedules by (namespace, schedule id), and what wakes the schedule loop.
+    pub schedules: HashMap<(String, String), schedule::Sched>,
+    pub schedule_notify: Arc<Notify>,
 }
 
 pub struct Engine {
@@ -263,6 +268,8 @@ impl Engine {
             dirty: HashSet::new(),
             actions: VecDeque::new(),
             defer_update_abort: false,
+            schedules: HashMap::new(),
+            schedule_notify: Arc::new(Notify::new()),
         };
         inner.recover()?;
         Ok(Arc::new(Engine {
@@ -335,6 +342,7 @@ impl Inner {
         if n > 0 {
             tracing::info!("recovered {n} open workflow runs");
         }
+        self.load_schedules()?;
         let _ = self.commit();
         Ok(())
     }
@@ -591,7 +599,7 @@ impl Inner {
         self.enforce_history_limits();
         self.run_actions();
         if self.dirty.is_empty() {
-            return Ok(());
+            return self.store.flush_schedules().map_err(internal);
         }
         let keys: Vec<Key> = self.dirty.drain().collect();
         let mut snapshots = Vec::new();

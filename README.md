@@ -4,7 +4,7 @@ A Temporal-compatible workflow server written in Rust. The official Temporal SDK
 exactly as they connect to the Temporal server: same gRPC API (`temporal.api.workflowservice.v1`),
 same port (7233), no SDK changes. Everything is stored in one SQLite file.
 
-Tested end to end with the official **Python SDK** (`temporalio` 1.36.1, 28 scenarios) and the
+Tested end to end with the official **Python SDK** (`temporalio` 1.36.1, 29 scenarios) and the
 official **Go SDK** (`go.temporal.io/sdk` 1.51.0).
 
 ## Run it
@@ -36,6 +36,7 @@ client = await Client.connect("127.0.0.1:7233", namespace="default")
 | Workflow retries | retry policy on workflows, execution and run timeouts |
 | Children | start, started/completed/failed/canceled/timed-out/terminated events, parent close policy (terminate, request cancel, abandon) |
 | Queries | ride along on the next workflow task, or go to a worker as a query-only task; reject conditions |
+| Schedules | create, describe, update, patch, delete, list/count, matching times, same behaviour as the Go server (224 side-by-side steps): calendar, cron-string and interval specs with time zones, DST, exclusions, start/end times and the Go server's deterministic jitter; catchup window, overlap policies (skip, buffer one/all, cancel/terminate other, allow all), pause and pause on failure, remaining actions, triggers, backfills, recent and future actions, last completion result; restored after a restart |
 | Updates | `UpdateWorkflowExecution` / `PollWorkflowExecutionUpdate`, same behaviour as the Go server (101 side-by-side steps): validators and rejections that leave no history, speculative workflow tasks, wait for accepted or completed, update-id dedupe, in-flight and total limits, aborts when the workflow closes or continues as new |
 | Durability | every change is written to SQLite in one transaction; open runs, timers, queued tasks and activity retries are restored after a restart |
 | Visibility | `ListWorkflowExecutions` / `CountWorkflowExecutions` with `WorkflowId`, `RunId`, `WorkflowType`, `TaskQueue`, `ExecutionStatus` filters joined with `AND` (`=` and `!=`) |
@@ -49,7 +50,7 @@ The full operation-by-operation comparison with the Go server is in [`PARITY.md`
 
 These answer with a clear error (`unimplemented` or `invalid argument`) instead of misbehaving:
 
-- Cron schedules and the Schedules API
+- Cron schedules on workflows (`cron_schedule`; the Schedules API is supported)
 - Nexus operations and update completion callbacks
 - Worker versioning / deployments, eager workflow start
 - Batch operations, archival, retention clean-up (closed runs are kept)
@@ -102,12 +103,13 @@ SDK workers / clients ──gRPC──► service.rs (WorkflowService)
                                ├─ wft.rs        workflow tasks and command processing
                                ├─ activity.rs   activity tasks, heartbeats, retries, timeouts
                                ├─ query.rs      queries
+                               ├─ schedule.rs   schedules and the scheduler (schedule_spec.rs: specs, jitter)
                                ├─ timers.rs     timer loop (user timers, timeouts, backoff)
                                ├─ events.rs     history events, buffering during a running task
                                └─ visibility.rs history reads, describe, list/count
                                    │
                                    ▼
-                              store.rs (SQLite: namespaces, run state, events, current runs)
+                              store.rs (SQLite: namespaces, run state, events, current runs, schedules)
 ```
 
 Each run's mutable state is itself a protobuf message (`state.rs`) saved next to its history
@@ -119,7 +121,7 @@ The protos under `proto/` are the Go server's contract (MIT, from temporalio/api
 GitHub Actions (`.github/workflows/ci.yml`) runs on every push to `main` and every pull request:
 formatting (rustfmt, ruff, gofmt), clippy with warnings as errors, release build, unit tests, the
 Python and Go SDK end-to-end tests, the contract check against the Go server, and the namespace,
-workflow-task, update and running-workflow side-by-side checks. Locally:
+workflow-task, update, running-workflow and schedule side-by-side checks. Locally:
 
 ```bash
 cargo test                                         # unit tests
@@ -128,6 +130,7 @@ cargo test                                         # unit tests
 ./scripts/namespace-parity.sh e2e/wft_parity.py   # same workflow-task steps on both servers, compared
 ./scripts/namespace-parity.sh e2e/update_parity.py  # same workflow-update steps on both servers, compared
 ./scripts/namespace-parity.sh e2e/running_parity.py # history paging, delete, update-with-start, options, reset
+./scripts/namespace-parity.sh e2e/schedule_parity.py # schedules: specs, triggers, backfills, overlap policies
 ./scripts/sync-protos.sh --check                    # proto/ still matches the Go server's contract
 ```
 
