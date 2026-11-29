@@ -231,7 +231,26 @@ async def s_pollers(c):
     out["poll with a short deadline"] = r
     r, _ = await poll_act(c, tq, "short", timeout=2)
     out["activity poll with a 2 s deadline"] = r
+    r, _ = await poll_wf(c, tq, "two", timeout=2.05)
+    out["poll just over 2 s"] = r
     out["short polls leave no poller"] = await spread(c, tq)
+    ws = c.workflow_service
+
+    async def raw(f, req, t):
+        try:
+            return MessageToDict(await f(req, timeout=timedelta(seconds=t)))
+        except RPCError as e:
+            return {"code": e.status.name, "message": e.message}
+
+    W, A = PollWorkflowTaskQueueRequest, PollActivityTaskQueueRequest
+    pw, pa = ws.poll_workflow_task_queue, ws.poll_activity_task_queue
+    q = TaskQueue(name=tq)
+    out["short poll, unknown namespace"] = await raw(pw, W(namespace="nope", task_queue=q, identity="i"), 1)
+    out["short poll, empty namespace"] = await raw(pa, A(namespace="", task_queue=q, identity="i"), 1)
+    out["identity too long"] = await raw(pw, W(namespace=ns(), task_queue=q, identity="i" * 256), 3)
+    out["identity at the limit"] = await raw(pa, A(namespace=ns(), task_queue=q, identity="i" * 255), 3)
+    out["short poll, identity too long"] = await raw(pa, A(namespace=ns(), task_queue=q, identity="i" * 256), 1)
+    out["identity too long, unknown namespace"] = await raw(pw, W(namespace="nope", task_queue=q, identity="i" * 256), 3)
     sticky = uniq("sticky")
     await poll_wf(c, "", "sw", tq=TaskQueue(name=sticky, kind=STICKY, normal_name=tq))
     out["sticky poller"] = await describe(c, tq=TaskQueue(name=sticky, kind=STICKY, normal_name=tq))
@@ -354,7 +373,10 @@ async def s_config(c):
     out["describe just below"] = await describe(c, tq, task_queue_type=ACT)
     await poll_act(c, tq, "ar", rps=3.0)
     out["API rate beats the worker's"] = await spread(c, tq, ACT)
-    out["partition sees the config"] = await describe(c, f"/_sys/{tq}/1", task_queue_type=ACT, report_config=True)
+    out["partition sees the config"] = await call(  # pollers depend on where the Go server put the poll
+        ws.describe_task_queue(dtq(f"/_sys/{tq}/1", task_queue_type=ACT, report_config=True)),
+        lambda d: {k: v for k, v in d.items() if k != "pollers"},
+    )
     out["empty workflow update"] = await up(task_queue_type=WF)
     await asyncio.sleep(0.5)
     out["describe workflow after"] = await describe(c, tq, report_config=True)
@@ -548,9 +570,25 @@ async def s_workers(c):
         "TaskQueue = [x]",
         "select = 'x'",
         "TaskQueue = 'a' and order = 'b'",
+        # The Go parser's limits.
+        "(" * 199 + "TaskQueue = 'tqa'" + ")" * 199,
+        "(" * 200 + "TaskQueue = 'tqa'" + ")" * 200,
+        "not " * 199 + "TaskQueue = 'x'",
+        "not " * 200 + "TaskQueue = 'x'",
+        " and ".join(["TaskQueue = 'tqa'"] * 995),
+        " and ".join(["TaskQueue = 'tqa'"] * 996),
+        " or ".join(["Foo = 'x'"] * 2000),
+        "-" * 30 + "1 = TaskQueue",
+        "TaskQueue = 'tqa' -- a comment",
+        "TaskQueue = 'tqa' /* a comment */ and SdkName = 'py'",
+        "TaskQueue = 'tqa' /* unterminated",
+        "f(f(f(TaskQueue)))",
     ]
     for q in queries:
-        out[f"query {q!r}"] = await count(q)
+        name = q if len(q) < 80 else f"{q[:40]}... ({len(q)} chars)"
+        out[f"query {name!r}"] = await count(q)
+    big = " AND ".join(["TaskQueue = 'tqa'"] * 100_000)
+    out["query with 100000 terms"] = await count(big)
     out["count all"] = await count()
     out["count with system workers"] = await count(system=True)
     out["list with a query"] = await lw(query="TaskQueue starts_with 'tq'", include_system_workers=True)

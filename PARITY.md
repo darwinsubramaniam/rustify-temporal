@@ -23,7 +23,7 @@ namespaces (38 steps), workflow tasks (`e2e/wft_parity.py`, 67 steps), workflow 
 history paging, delete, update-with-start, options, pause, reset), schedules
 (`e2e/schedule_parity.py`, 224 steps: specs, triggers, backfills, overlap policies, pause,
 remaining actions, results, list) and workers and task queues
-(`e2e/task_queue_parity.py`, 244 steps: DescribeTaskQueue, pollers, stats, config, worker registry,
+(`e2e/task_queue_parity.py`, 264 steps: DescribeTaskQueue, pollers, stats, config, worker registry,
 shutdown), all identical. Deprecated
 namespaces refuse new workflows, deleted ones refuse everything but describe and list.
 
@@ -171,15 +171,15 @@ queries, updates, children, continue-as-new, retries, cancel, terminate, history
 | Operation | rustify | Notes |
 |---|---|---|
 | `CountWorkers` | ✅ Yes | Same query language as ListWorkers. |
-| `DescribeTaskQueue` | 🟡 Partial | Matches the Go server (244-step check) in legacy and enhanced modes: pollers, backlog stats by priority, effective rate limit, config, task reachability, its 5 s cache. One queue stands for the Go server's 4 partitions (pollers and backlog show on the root); versioning info is the unversioned default (worker versioning is missing); the legacy status' read/ack levels are 0. |
+| `DescribeTaskQueue` | 🟡 Partial | Matches the Go server (264-step check) in legacy and enhanced modes: pollers, backlog stats by priority, effective rate limit, config, task reachability, its 5 s cache. One queue stands for the Go server's 4 partitions (pollers and backlog show on the root); versioning info is the unversioned default (worker versioning is missing); the legacy status' read/ack levels are 0. |
 | `DescribeWorker` | ✅ Yes | By worker instance key. |
 | `FetchWorkerConfig` | 🟡 Partial | Answers like a Go server with worker commands turned off (its default). |
 | `ListTaskQueuePartitions` | ✅ Yes | The Go server's 4 partitions per queue, all owned by this server. |
-| `ListWorkers` | ✅ Yes | Same query language as the Go server (fields, operators, its syntax errors), paging, system workers. |
+| `ListWorkers` | ✅ Yes | Same query language as the Go server (fields, operators, its syntax errors and nesting/depth limits), paging, system workers; entries expire on a timer and are capped at 1,000,000 like the Go registry. |
 | `PollWorkflowExecutionTimeSkipping` | 🟡 Partial | Answers like a Go server with time skipping turned off (its default). |
 | `RecordWorkerHeartbeat` | ✅ Yes | Kept in memory like the Go server: workers expire 5 minutes after their last heartbeat, a shutdown heartbeat removes them. |
-| `ShutdownWorker` | 🟡 Partial | Matches the Go server (244-step check): the worker's polls end and are refused for 30 s, it leaves the poller list, its last heartbeat is recorded, its sticky queue's pollers are forgotten. New sticky tasks still wait for the sticky timeout instead of moving to the normal queue at once. |
-| `UpdateTaskQueueConfig` | 🟡 Partial | Matches the Go server (244-step check): validation, queue and fairness-key rate limits, fairness weight overrides, update metadata; persisted. The rates show in DescribeTaskQueue but dispatch is not throttled by them yet. |
+| `ShutdownWorker` | 🟡 Partial | Matches the Go server (264-step check): the worker's polls end and are refused for 30 s, it leaves the poller list, its last heartbeat is recorded, its sticky queue's pollers are forgotten. New sticky tasks still wait for the sticky timeout instead of moving to the normal queue at once. |
+| `UpdateTaskQueueConfig` | 🟡 Partial | Matches the Go server (264-step check): validation, queue and fairness-key rate limits, fairness weight overrides, update metadata; persisted. The rates show in DescribeTaskQueue but dispatch is not throttled by them yet. |
 | `UpdateWorkerConfig` | 🟡 Partial | Answers like a Go server with worker commands turned off (its default). |
 
 ### Workflow rules (0/5)
