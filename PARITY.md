@@ -13,7 +13,7 @@ response shape, including the ones that answer *unimplemented*.
 
 | API | Operations | ✅ Yes | 🟡 Partial | ❌ No |
 |---|---|---|---|---|
-| WorkflowService (what SDKs and the CLI use) | 123 | 32 | 27 | 64 |
+| WorkflowService (what SDKs and the CLI use) | 123 | 38 | 26 | 59 |
 | OperatorService (search attributes, clusters, Nexus endpoints) | 15 | 0 | 0 | 15 |
 | AdminService (internal: tdbg, replication, DLQ tools) | 50 | 0 | 0 | 50 |
 
@@ -22,9 +22,10 @@ namespaces (38 steps), workflow tasks (`e2e/wft_parity.py`, 67 steps), workflow 
 (`e2e/update_parity.py`, 101 steps), running workflows (`e2e/running_parity.py`, 137 steps:
 history paging, delete, update-with-start, options, pause, reset), schedules
 (`e2e/schedule_parity.py`, 224 steps: specs, triggers, backfills, overlap policies, pause,
-remaining actions, results, list) and workers and task queues
+remaining actions, results, list), workers and task queues
 (`e2e/task_queue_parity.py`, 264 steps: DescribeTaskQueue, pollers, stats, config, worker registry,
-shutdown), all identical. Deprecated
+shutdown) and visibility (`e2e/visibility_parity.py`, 408 steps: queries, errors, custom search
+attributes, paging, the older list APIs), all identical. Deprecated
 namespaces refuse new workflows, deleted ones refuse everything but describe and list.
 
 Everything a worker needs to run workflows (start, workflow and activity tasks, timers, signals,
@@ -192,17 +193,17 @@ queries, updates, children, continue-as-new, retries, cancel, terminate, history
 | `ListWorkflowRules` | ❌ No |  |
 | `TriggerWorkflowRule` | ❌ No |  |
 
-### Visibility (listing and searching runs) (2/7)
+### Visibility (listing and searching runs) (7/7)
 
 | Operation | rustify | Notes |
 |---|---|---|
-| `CountWorkflowExecutions` | 🟡 Partial | Same filters as List; no GROUP BY. |
-| `ListWorkflowExecutions` | 🟡 Partial | Filters on WorkflowId, RunId, WorkflowType, TaskQueue, ExecutionStatus with = / != and AND only. |
-| `GetSearchAttributes` | ❌ No |  |
-| `ListArchivedWorkflowExecutions` | ❌ No |  |
-| `ListClosedWorkflowExecutions` | ❌ No |  |
-| `ListOpenWorkflowExecutions` | ❌ No |  |
-| `ScanWorkflowExecutions` | ❌ No |  |
+| `CountWorkflowExecutions` | ✅ Yes | Same queries as List, plus GROUP BY ExecutionStatus. |
+| `GetSearchAttributes` | ✅ Yes | Every search attribute of the SQL store (system, predefined and the pre-allocated custom fields). |
+| `ListArchivedWorkflowExecutions` | 🟡 Partial | Answers like a Go server whose namespaces have visibility archival off (archival isn't supported). |
+| `ListClosedWorkflowExecutions` | ✅ Yes | Close time, workflow id, type and status filters, translated to a query like the Go server does. |
+| `ListOpenWorkflowExecutions` | ✅ Yes | Start time, workflow id and type filters, translated to a query like the Go server does. |
+| `ListWorkflowExecutions` | ✅ Yes | The Go SQL visibility query language, matching the Go server (408-step check): system and custom search attributes, AND/OR/NOT, =, !=, <, >, BETWEEN, IN, STARTS_WITH, IS NULL, NOW() arithmetic, Text and KeywordList matching, the same parser errors; ORDER BY refused as by the SQL store. Paged newest first. |
+| `ScanWorkflowExecutions` | ✅ Yes | Same as List, as on the Go server. |
 
 ### Server and cluster info (2/2)
 
@@ -272,7 +273,7 @@ Used by `tdbg`, `temporal operator` admin commands and replication. Served with 
 | Sticky queues and partial history | ✅ | ✅ Yes | Falls back to the normal queue after the sticky timeout. |
 | Workflow-task failure, timeout and retry | ✅ | ✅ Yes | Retries after the first failure are transient (written only if they complete); later attempts get longer timeouts. |
 | Workflow id reuse and conflict policies | ✅ | ✅ Yes |  |
-| Search attribute upsert and memo update | ✅ | 🟡 Partial | Stored and shown; not searchable in list filters. |
+| Search attribute upsert and memo update | ✅ | ✅ Yes | Searchable once written; values checked against the namespace's aliases and types at start, like the Go server. |
 | Start delay | ✅ | ✅ Yes |  |
 | Cron schedules | ✅ | ❌ No | Rejected with a clear error. |
 | Workflow updates | ✅ | ✅ Yes | Speculative tasks, rejections leave no history, limits (10 in flight, 2000 total), continue-as-new hint, update-with-start. |
@@ -294,8 +295,8 @@ Used by `tdbg`, `temporal operator` admin commands and replication. Served with 
 | Feature | Go server | rustify | Notes |
 |---|---|---|---|
 | Persistence | Cassandra, MySQL, PostgreSQL, SQLite | SQLite only | One file; WAL mode. |
-| Visibility store | Elasticsearch / OpenSearch, SQL with advanced queries | Basic SQLite filters |  |
-| Custom search attributes | ✅ Registered per namespace | ❌ No | Upserts are stored but can't be registered or queried. |
+| Visibility store | Elasticsearch / OpenSearch, SQL with advanced queries | ✅ SQLite, like the Go SQL store | Same table layout and query language as the Go SQLite visibility store; records are written with the run, not asynchronously. |
+| Custom search attributes | ✅ Registered per namespace | 🟡 Partial | Aliases for the pre-allocated fields (Keyword01...) set with UpdateNamespace, as the Go SQL store keeps them; the OperatorService calls that wrap this are missing. |
 | Retention clean-up of closed runs | ✅ | ❌ No | Closed runs are kept forever. |
 | Archival (history and visibility) | ✅ File store, S3, GCS | ❌ No |  |
 | Scaling out | Many nodes, sharded history, partitioned task queues, membership ring | ❌ One process | One lock over all runs. |

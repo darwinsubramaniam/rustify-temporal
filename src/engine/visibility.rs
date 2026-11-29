@@ -1,7 +1,7 @@
-//! Reading runs: history (with long-poll), describe, and list/count with a small query language.
+//! Reading runs: history (with long-poll) and describe. Listing and counting runs is in
+//! [`super::listing`].
 
 use super::*;
-use crate::store::ListFilter;
 
 /// A history continuation token (opaque to clients).
 #[derive(serde::Serialize, serde::Deserialize, Clone, Debug, Default)]
@@ -93,88 +93,6 @@ pub fn exec_info(ex: &Execution) -> workflow_pb::WorkflowExecutionInfo {
         first_run_id: s.first_run_id.clone(),
         ..Default::default()
     }
-}
-
-/// Parse a list query like `WorkflowType = 'x' AND ExecutionStatus = "Running"`.
-pub fn parse_query(q: &str) -> R<ListFilter> {
-    let mut f = ListFilter::default();
-    let mut q = q.trim().to_string();
-    if let Some(i) = q.to_lowercase().find("order by") {
-        q.truncate(i);
-    }
-    let q = q.trim();
-    if q.is_empty() {
-        return Ok(f);
-    }
-    let lower = q.to_lowercase();
-    let mut parts = Vec::new();
-    let mut start = 0;
-    let bytes = lower.as_bytes();
-    let mut i = 0;
-    let mut quote: Option<u8> = None;
-    while i < bytes.len() {
-        let c = bytes[i];
-        match quote {
-            Some(qc) if c == qc => quote = None,
-            Some(_) => {}
-            None if c == b'\'' || c == b'"' => quote = Some(c),
-            None if lower[i..].starts_with(" and ") => {
-                parts.push(&q[start..i]);
-                start = i + 5;
-                i += 4;
-            }
-            None => {}
-        }
-        i += 1;
-    }
-    parts.push(&q[start..]);
-    for p in parts {
-        let p = p.trim().trim_start_matches('(').trim_end_matches(')').trim();
-        let (field, value, op) = if let Some(idx) = p.find("!=") {
-            (p[..idx].trim(), p[idx + 2..].trim(), "!=")
-        } else if let Some(idx) = p.find('=') {
-            (p[..idx].trim(), p[idx + 1..].trim(), "=")
-        } else {
-            return Err(invalid(format!(
-                "Unsupported list filter: {p}. Use Field = 'value' joined with AND."
-            )));
-        };
-        let value = value.trim_matches(|c| c == '\'' || c == '"').to_string();
-        let col: &'static str = match (field.trim_matches('`'), op) {
-            ("WorkflowId", "=") => "workflow_id =",
-            ("WorkflowId", _) => "workflow_id !=",
-            ("RunId", "=") => "run_id =",
-            ("RunId", _) => "run_id !=",
-            ("WorkflowType", "=") => "workflow_type =",
-            ("WorkflowType", _) => "workflow_type !=",
-            ("TaskQueue", "=") => "task_queue =",
-            ("TaskQueue", _) => "task_queue !=",
-            ("ExecutionStatus", op) => {
-                let st = match value.as_str() {
-                    "Running" => 1,
-                    "Completed" => 2,
-                    "Failed" => 3,
-                    "Canceled" => 4,
-                    "Terminated" => 5,
-                    "ContinuedAsNew" => 6,
-                    "TimedOut" => 7,
-                    other => other
-                        .parse::<i64>()
-                        .map_err(|_| invalid(format!("Unknown ExecutionStatus {other}")))?,
-                };
-                f.conds
-                    .push((if op == "=" { "status =" } else { "status !=" }, st.into()));
-                continue;
-            }
-            (other, _) => {
-                return Err(invalid(format!(
-                    "Filtering on {other} is not supported by this server yet."
-                )));
-            }
-        };
-        f.conds.push((col, value.into()));
-    }
-    Ok(f)
 }
 
 impl Inner {
@@ -340,61 +258,5 @@ impl Inner {
             }),
             ..Default::default()
         })
-    }
-
-    pub fn list(
-        &mut self,
-        ns: &str,
-        query: &str,
-        page_size: i32,
-        token: &[u8],
-    ) -> R<(Vec<workflow_pb::WorkflowExecutionInfo>, Vec<u8>)> {
-        self.ns_id(ns)?;
-        let f = parse_query(query)?;
-        let size = if page_size <= 0 { 1000 } else { page_size.min(1000) } as i64;
-        let offset = std::str::from_utf8(token)
-            .ok()
-            .and_then(|s| s.parse::<i64>().ok())
-            .unwrap_or(0);
-        // Make sure in-memory changes are visible.
-        self.commit()?;
-        let rows = self.store.list(ns, &f, size, offset).map_err(internal)?;
-        let next = if rows.len() as i64 == size {
-            (offset + size).to_string().into_bytes()
-        } else {
-            vec![]
-        };
-        Ok((rows, next))
-    }
-
-    pub fn count(&mut self, ns: &str, query: &str) -> R<i64> {
-        self.ns_id(ns)?;
-        let f = parse_query(query)?;
-        self.commit()?;
-        self.store.count(ns, &f).map_err(internal)
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::parse_query;
-
-    #[test]
-    fn parses_simple_filters() {
-        let f =
-            parse_query("WorkflowType = 'Hello' AND ExecutionStatus = \"Running\" ORDER BY StartTime DESC").unwrap();
-        assert_eq!(f.conds.len(), 2);
-        assert_eq!(f.conds[0].0, "workflow_type =");
-        assert_eq!(f.conds[1].0, "status =");
-        assert!(parse_query("").unwrap().conds.is_empty());
-        // "and" inside a quoted value is not a separator
-        let f = parse_query("WorkflowId = 'a and b'").unwrap();
-        assert_eq!(f.conds.len(), 1);
-    }
-
-    #[test]
-    fn rejects_unsupported_filters() {
-        assert!(parse_query("CustomKeywordField = 'x'").is_err());
-        assert!(parse_query("StartTime > '2020-01-01'").is_err());
     }
 }

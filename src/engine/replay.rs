@@ -76,6 +76,7 @@ pub fn rebuild(base: &Execution, upto: i64, run_id: &str, request_id: &str) -> E
             A::WorkflowTaskCompletedEventAttributes(x) => {
                 s.last_completed_started_id = x.started_event_id;
                 s.wft = None;
+                super::listing::track_build_ids(&mut s, x.worker_version.as_ref());
             }
             A::WorkflowTaskFailedEventAttributes(_) | A::WorkflowTaskTimedOutEventAttributes(_) => {
                 s.wft = None;

@@ -207,6 +207,15 @@ impl Inner {
         // Check every command and update message before writing anything; a bad one fails the
         // task (or, for an oversized payload, terminates the workflow), as the Go server does.
         let mut reject = validate_commands(&ex, &r.commands).err();
+        if reject.is_none()
+            && let Some(msg) = self.check_command_search_attributes(&ex, &r.commands)
+        {
+            reject = Some(Reject {
+                cause: enums::WorkflowTaskFailedCause::BadSearchAttributes,
+                msg,
+                terminate: false,
+            });
+        }
         // A workflow can't close while new events it hasn't seen are waiting.
         let closes = r.commands.iter().any(|c| {
             matches!(
@@ -283,6 +292,7 @@ impl Inner {
                 }),
             );
             ex.s.last_completed_started_id = w.started_id;
+            ex.vis_dirty |= super::listing::track_build_ids(&mut ex.s, r.worker_version_stamp.as_ref());
         }
         ex.s.wft = None;
         match r.sticky_attributes.as_ref().and_then(|s| {
@@ -610,6 +620,7 @@ impl Inner {
                 );
             }
             C::UpsertWorkflowSearchAttributesCommandAttributes(c) => {
+                ex.vis_dirty = true;
                 if let Some(sa) = &c.search_attributes {
                     let cur = ex.s.search_attributes.get_or_insert_with(Default::default);
                     for (k, v) in &sa.indexed_fields {
@@ -631,6 +642,7 @@ impl Inner {
                 );
             }
             C::ModifyWorkflowPropertiesCommandAttributes(c) => {
+                ex.vis_dirty = true;
                 if let Some(m) = &c.upserted_memo {
                     let cur = ex.s.memo.get_or_insert_with(Default::default);
                     for (k, v) in &m.fields {

@@ -31,9 +31,8 @@ implemented = set(re.findall(r"async fn (\w+)\(", (ROOT / "src/service.rs").read
 PARTIAL = {
     "StartWorkflowExecution": "No cron schedules, eager workflow start, completion callbacks, versioning override or request links.",
     "SignalWithStartWorkflowExecution": "Same limits as StartWorkflowExecution.",
-    "ListWorkflowExecutions": "Filters on WorkflowId, RunId, WorkflowType, TaskQueue, ExecutionStatus with = / != and AND only.",
-    "CountWorkflowExecutions": "Same filters as List; no GROUP BY.",
     "DescribeTaskQueue": "Matches the Go server (264-step check) in legacy and enhanced modes: pollers, backlog stats by priority, effective rate limit, config, task reachability, its 5 s cache. One queue stands for the Go server's 4 partitions (pollers and backlog show on the root); versioning info is the unversioned default (worker versioning is missing); the legacy status' read/ack levels are 0.",
+    "ListArchivedWorkflowExecutions": "Answers like a Go server whose namespaces have visibility archival off (archival isn't supported).",
     "DescribeWorkflowExecution": "No callbacks, pending Nexus operations or versioning info.",
     "RespondWorkflowTaskCompleted": "Matches the Go server (67-step and 101-step checks), including update messages, eager activities, size limits and retries; Nexus commands belong to that missing area.",
     "PollWorkflowTaskQueue": "Matches the Go server (67-step and 101-step checks), including update messages; worker-versioning and poller-autoscaling fields belong to those missing areas.",
@@ -81,6 +80,12 @@ NOTES = {
     "CountWorkers": "Same query language as ListWorkers.",
     "DescribeWorker": "By worker instance key.",
     "ListTaskQueuePartitions": "The Go server's 4 partitions per queue, all owned by this server.",
+    "ListWorkflowExecutions": "The Go SQL visibility query language, matching the Go server (408-step check): system and custom search attributes, AND/OR/NOT, =, !=, <, >, BETWEEN, IN, STARTS_WITH, IS NULL, NOW() arithmetic, Text and KeywordList matching, the same parser errors; ORDER BY refused as by the SQL store. Paged newest first.",
+    "CountWorkflowExecutions": "Same queries as List, plus GROUP BY ExecutionStatus.",
+    "ScanWorkflowExecutions": "Same as List, as on the Go server.",
+    "ListOpenWorkflowExecutions": "Start time, workflow id and type filters, translated to a query like the Go server does.",
+    "ListClosedWorkflowExecutions": "Close time, workflow id, type and status filters, translated to a query like the Go server does.",
+    "GetSearchAttributes": "Every search attribute of the SQL store (system, predefined and the pre-allocated custom fields).",
 }
 
 GROUPS = [
@@ -161,9 +166,10 @@ p("namespaces (38 steps), workflow tasks (`e2e/wft_parity.py`, 67 steps), workfl
 p("(`e2e/update_parity.py`, 101 steps), running workflows (`e2e/running_parity.py`, 137 steps:")
 p("history paging, delete, update-with-start, options, pause, reset), schedules")
 p("(`e2e/schedule_parity.py`, 224 steps: specs, triggers, backfills, overlap policies, pause,")
-p("remaining actions, results, list) and workers and task queues")
+p("remaining actions, results, list), workers and task queues")
 p("(`e2e/task_queue_parity.py`, 264 steps: DescribeTaskQueue, pollers, stats, config, worker registry,")
-p("shutdown), all identical. Deprecated")
+p("shutdown) and visibility (`e2e/visibility_parity.py`, 408 steps: queries, errors, custom search")
+p("attributes, paging, the older list APIs), all identical. Deprecated")
 p("namespaces refuse new workflows, deleted ones refuse everything but describe and list.\n")
 p("Everything a worker needs to run workflows (start, workflow and activity tasks, timers, signals,")
 p("queries, updates, children, continue-as-new, retries, cancel, terminate, history) is in the ✅ and 🟡 rows.\n")
@@ -223,8 +229,8 @@ for row in [
     (
         "Search attribute upsert and memo update",
         "✅",
-        "🟡 Partial",
-        "Stored and shown; not searchable in list filters.",
+        "✅ Yes",
+        "Searchable once written; values checked against the namespace's aliases and types at start, like the Go server.",
     ),
     ("Start delay", "✅", "✅ Yes", ""),
     ("Cron schedules", "✅", "❌ No", "Rejected with a clear error."),
@@ -275,12 +281,17 @@ p("| Feature | Go server | rustify | Notes |")
 p("|---|---|---|---|")
 for row in [
     ("Persistence", "Cassandra, MySQL, PostgreSQL, SQLite", "SQLite only", "One file; WAL mode."),
-    ("Visibility store", "Elasticsearch / OpenSearch, SQL with advanced queries", "Basic SQLite filters", ""),
+    (
+        "Visibility store",
+        "Elasticsearch / OpenSearch, SQL with advanced queries",
+        "✅ SQLite, like the Go SQL store",
+        "Same table layout and query language as the Go SQLite visibility store; records are written with the run, not asynchronously.",
+    ),
     (
         "Custom search attributes",
         "✅ Registered per namespace",
-        "❌ No",
-        "Upserts are stored but can't be registered or queried.",
+        "🟡 Partial",
+        "Aliases for the pre-allocated fields (Keyword01...) set with UpdateNamespace, as the Go SQL store keeps them; the OperatorService calls that wrap this are missing.",
     ),
     ("Retention clean-up of closed runs", "✅", "❌ No", "Closed runs are kept forever."),
     ("Archival (history and visibility)", "✅ File store, S3, GCS", "❌ No", ""),

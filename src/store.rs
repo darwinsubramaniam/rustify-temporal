@@ -3,16 +3,30 @@
 
 use anyhow::Result;
 use prost::Message;
-use rusqlite::{Connection, OptionalExtension, params, params_from_iter};
+use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::state::ExecState;
 use crate::util::{history, workflow_pb};
+
+#[path = "store_visibility.rs"]
+mod visibility;
+pub use visibility::{
+    PageToken, VisReader, VisRow, count as visibility_count, count_groups as visibility_count_groups,
+    page as visibility_page,
+};
 
 pub struct Store {
     conn: Connection,
     /// Schedule rows to write (None: delete) with the next save, in the same transaction as the
     /// runs the schedules started.
     pending_schedules: std::collections::HashMap<(String, String), Option<Vec<u8>>>,
+    /// The database file (`:memory:` for an in-memory one).
+    path: String,
+    /// What was last written for each open run's visibility record, so unchanged records
+    /// aren't rewritten.
+    vis_seen: std::collections::HashMap<(String, String), visibility::Seen>,
+    /// Visibility records to write with the next save.
+    vis_staged: Vec<VisRow>,
 }
 
 /// One run to save: its state, the events not yet saved, and its visibility record.
@@ -25,12 +39,6 @@ pub struct SaveItem<'a> {
 
 /// A stored task queue configuration: (namespace, task queue, type, clock in ms, encoded config).
 pub type TaskQueueConfigRow = (String, String, i32, i64, Vec<u8>);
-
-/// Visibility filter: column = value pairs joined with AND.
-#[derive(Default, Debug, Clone)]
-pub struct ListFilter {
-    pub conds: Vec<(&'static str, rusqlite::types::Value)>,
-}
 
 impl Store {
     pub fn open(path: &str) -> Result<Store> {
@@ -61,7 +69,7 @@ impl Store {
                 info          BLOB NOT NULL,
                 PRIMARY KEY (namespace, run_id)
              );
-             CREATE INDEX IF NOT EXISTS executions_by_start ON executions(namespace, start_ms DESC);
+             DROP INDEX IF EXISTS executions_by_start;
              CREATE INDEX IF NOT EXISTS executions_by_status ON executions(status);
              CREATE TABLE IF NOT EXISTS events (
                 namespace TEXT NOT NULL,
@@ -94,9 +102,13 @@ impl Store {
                 PRIMARY KEY (namespace, task_queue, task_type)
              );",
         )?;
+        visibility::create(&conn)?;
         Ok(Store {
             conn,
             pending_schedules: Default::default(),
+            path: path.to_string(),
+            vis_seen: Default::default(),
+            vis_staged: Vec::new(),
         })
     }
 
@@ -255,8 +267,10 @@ impl Store {
             }
         }
         Self::write_schedules(&tx, &self.pending_schedules)?;
+        let vis = visibility::write_rows(&tx, &std::mem::take(&mut self.vis_staged), &self.vis_seen)?;
         tx.commit()?;
         self.pending_schedules.clear();
+        self.remember_visibility(vis);
         Ok(())
     }
 
@@ -275,44 +289,10 @@ impl Store {
             "DELETE FROM current_executions WHERE namespace = ?1 AND workflow_id = ?2 AND run_id = ?3",
             params![ns, workflow_id, run_id],
         )?;
+        Self::delete_visibility(&tx, ns, run_id)?;
         tx.commit()?;
+        self.vis_seen.remove(&(ns.to_string(), run_id.to_string()));
         Ok(())
-    }
-
-    fn where_clause(ns: &str, f: &ListFilter) -> (String, Vec<rusqlite::types::Value>) {
-        let mut sql = String::from("namespace = ?");
-        let mut args: Vec<rusqlite::types::Value> = vec![ns.to_string().into()];
-        for (col, v) in &f.conds {
-            sql.push_str(&format!(" AND {col} ?"));
-            args.push(v.clone());
-        }
-        (sql, args)
-    }
-
-    pub fn list(
-        &self,
-        ns: &str,
-        f: &ListFilter,
-        limit: i64,
-        offset: i64,
-    ) -> Result<Vec<workflow_pb::WorkflowExecutionInfo>> {
-        let (w, mut args) = Self::where_clause(ns, f);
-        let sql = format!("SELECT info FROM executions WHERE {w} ORDER BY start_ms DESC, run_id LIMIT ? OFFSET ?");
-        args.push(limit.into());
-        args.push(offset.into());
-        let mut st = self.conn.prepare(&sql)?;
-        let rows = st.query_map(params_from_iter(args.iter()), |r| r.get::<_, Vec<u8>>(0))?;
-        let mut out = Vec::new();
-        for b in rows {
-            out.push(workflow_pb::WorkflowExecutionInfo::decode(b?.as_slice())?);
-        }
-        Ok(out)
-    }
-
-    pub fn count(&self, ns: &str, f: &ListFilter) -> Result<i64> {
-        let (w, args) = Self::where_clause(ns, f);
-        let sql = format!("SELECT COUNT(*) FROM executions WHERE {w}");
-        Ok(self.conn.query_row(&sql, params_from_iter(args.iter()), |r| r.get(0))?)
     }
 
     pub fn save_task_queue_config(&self, ns: &str, tq: &str, task_type: i32, clock_ms: i64, data: &[u8]) -> Result<()> {

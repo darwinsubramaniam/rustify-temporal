@@ -40,7 +40,7 @@ client = await Client.connect("127.0.0.1:7233", namespace="default")
 | Updates | `UpdateWorkflowExecution` / `PollWorkflowExecutionUpdate`, same behaviour as the Go server (101 side-by-side steps): validators and rejections that leave no history, speculative workflow tasks, wait for accepted or completed, update-id dedupe, in-flight and total limits, aborts when the workflow closes or continues as new |
 | Workers and task queues | same behaviour as the Go server (264 side-by-side steps): `DescribeTaskQueue` in legacy and enhanced modes (pollers, backlog stats by priority, effective rate limits, config), `ListTaskQueuePartitions`, `UpdateTaskQueueConfig` (rate limits and fairness weights, persisted; reported, not yet enforced), the worker registry (`RecordWorkerHeartbeat`, `ListWorkers` / `CountWorkers` with the Go server's query language, `DescribeWorker`), `ShutdownWorker` (ends and refuses the worker's polls); tasks are handed out by priority |
 | Durability | every change is written to SQLite in one transaction; open runs, timers, queued tasks and activity retries are restored after a restart |
-| Visibility | `ListWorkflowExecutions` / `CountWorkflowExecutions` with `WorkflowId`, `RunId`, `WorkflowType`, `TaskQueue`, `ExecutionStatus` filters joined with `AND` (`=` and `!=`) |
+| Visibility | list, count (with `GROUP BY ExecutionStatus`), scan, list open/closed, `GetSearchAttributes`; the Go SQL visibility query language with the same results and errors as the Go server (408 side-by-side steps): system and custom search attributes, `AND`/`OR`/`NOT`, `BETWEEN`, `IN`, `STARTS_WITH`, `IS NULL`, `NOW() - '1h'`, Text and KeywordList matching, paging; custom search attribute aliases set with `UpdateNamespace` and checked at start |
 | Other | gRPC health service, gzip compression, `GetSystemInfo`, `GetClusterInfo` |
 
 ## Not yet
@@ -55,8 +55,8 @@ These answer with a clear error (`unimplemented` or `invalid argument`) instead 
 - Nexus operations and update completion callbacks
 - Worker versioning / deployments, eager workflow start
 - Batch operations, archival, retention clean-up (closed runs are kept)
-- Advanced visibility: custom search attributes in list filters, time ranges, `OR`, `ORDER BY`
-- The Operator service (custom search attribute registration)
+- `ORDER BY` in visibility queries (refused, as by the Go server's SQL visibility store)
+- The Operator service (`AddSearchAttributes` and friends; aliases can be set with `UpdateNamespace`)
 - Multi-node clustering, TLS and authorization
 - The Temporal Web UI (it needs more of the API than is implemented)
 
@@ -107,10 +107,14 @@ SDK workers / clients ──gRPC──► service.rs (WorkflowService)
                                ├─ schedule.rs   schedules and the scheduler (schedule_spec.rs: specs, jitter)
                                ├─ timers.rs     timer loop (user timers, timeouts, backoff)
                                ├─ events.rs     history events, buffering during a running task
-                               └─ visibility.rs history reads, describe, list/count
+                               ├─ visibility.rs history reads, describe
+                               ├─ listing.rs    list/count/scan: a visibility record per run
+                               ├─ vquery/       the visibility query language (parser, checks, SQL)
+                               └─ sadefs.rs     search attribute definitions and aliases
                                    │
                                    ▼
-                              store.rs (SQLite: namespaces, run state, events, current runs, schedules)
+                              store.rs (SQLite: namespaces, run state, events, current runs, schedules,
+                                        visibility records with full-text indexes)
 ```
 
 Each run's mutable state is itself a protobuf message (`state.rs`) saved next to its history
@@ -122,7 +126,7 @@ The protos under `proto/` are the Go server's contract (MIT, from temporalio/api
 GitHub Actions (`.github/workflows/ci.yml`) runs on every push to `main` and every pull request:
 formatting (rustfmt, ruff, gofmt), clippy with warnings as errors, release build, unit tests, the
 Python and Go SDK end-to-end tests, the contract check against the Go server, and the namespace,
-workflow-task, update, running-workflow and schedule side-by-side checks. Locally:
+workflow-task, update, running-workflow, schedule and visibility side-by-side checks. Locally:
 
 ```bash
 cargo test                                         # unit tests
@@ -132,6 +136,7 @@ cargo test                                         # unit tests
 ./scripts/namespace-parity.sh e2e/update_parity.py  # same workflow-update steps on both servers, compared
 ./scripts/namespace-parity.sh e2e/running_parity.py # history paging, delete, update-with-start, options, reset
 ./scripts/namespace-parity.sh e2e/schedule_parity.py # schedules: specs, triggers, backfills, overlap policies
+./scripts/namespace-parity.sh e2e/visibility_parity.py # visibility queries, errors, custom search attributes, paging
 ./scripts/sync-protos.sh --check                    # proto/ still matches the Go server's contract
 ```
 

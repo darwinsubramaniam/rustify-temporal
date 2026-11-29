@@ -265,6 +265,7 @@ impl Inner {
         if tq.is_empty() {
             return Err(invalid("TaskQueue is not set on request."));
         }
+        self.validate_search_attributes(&r.namespace, r.search_attributes.as_ref())?;
         if let Some(rid) = self.current.get(&(r.namespace.clone(), r.workflow_id.clone())).cloned() {
             let key = (r.namespace.clone(), rid.clone());
             if self.ensure_loaded(&key)? {
@@ -393,6 +394,9 @@ impl Inner {
 
     pub fn signal_with_start(&mut self, r: wsv1::SignalWithStartWorkflowExecutionRequest) -> R<(String, bool)> {
         self.ns_id(&r.namespace)?;
+        // Checked even when the workflow is running and only gets the signal, as the Go
+        // frontend does.
+        self.validate_search_attributes(&r.namespace, r.search_attributes.as_ref())?;
         if let Some(rid) = self.current.get(&(r.namespace.clone(), r.workflow_id.clone())).cloned() {
             let key = (r.namespace.clone(), rid.clone());
             if self.ensure_loaded(&key)? && self.execs[&key].s.is_open() {
@@ -573,6 +577,7 @@ impl Inner {
     pub fn finish_close(&mut self, ex: &mut Execution, status: enums::WorkflowExecutionStatus, notify_parent: bool) {
         ex.s.status = status as i32;
         ex.s.close_ms = now_ms();
+        ex.vis_dirty = true;
         ex.s.wft = None;
         ex.s.wft_due_ms = 0;
         ex.s.timers.clear();
@@ -639,8 +644,10 @@ impl Inner {
             identity: ex.s.identity.clone(),
             request_id: new_id(),
             retry_policy: ex.s.retry_policy.clone(),
-            memo: ex.s.memo.clone(),
-            search_attributes: ex.s.search_attributes.clone(),
+            // Like the Go server's retries and cron runs: the memo and search attributes the run
+            // started with (not upserted ones, nor BuildIds).
+            memo: a.memo.clone(),
+            search_attributes: a.search_attributes.clone(),
             header: ex.s.header.clone(),
             attempt: 1,
             first_run_id: ex.s.first_run_id.clone(),
@@ -733,12 +740,9 @@ impl Inner {
         if c.header.is_some() {
             p.header = c.header.clone();
         }
-        if c.memo.is_some() {
-            p.memo = c.memo.clone();
-        }
-        if c.search_attributes.is_some() {
-            p.search_attributes = c.search_attributes.clone();
-        }
+        // Like the Go server, the new run's memo and search attributes are the command's only.
+        p.memo = c.memo.clone();
+        p.search_attributes = c.search_attributes.clone();
         p.initiator = if c.initiator == 0 {
             enums::ContinueAsNewInitiator::Workflow as i32
         } else {
@@ -912,11 +916,15 @@ impl Inner {
                 }
             }
         }
-        let (pwid, pns_id) = match self.ensure_loaded(&parent)? {
-            true => (
-                self.execs[&parent].s.workflow_id.clone(),
-                self.execs[&parent].s.namespace_id.clone(),
-            ),
+        let (pwid, pns_id, (root_wid, root_rid)) = match self.ensure_loaded(&parent)? {
+            true => {
+                let ps = &self.execs[&parent].s;
+                (
+                    ps.workflow_id.clone(),
+                    ps.namespace_id.clone(),
+                    super::listing::root_of(ps),
+                )
+            }
             false => return Ok(()),
         };
         let p = StartParams {
@@ -942,6 +950,8 @@ impl Inner {
                 workflow_id: pwid,
                 run_id: parent.1.clone(),
                 initiated_event_id: initiated_id,
+                root_workflow_id: root_wid,
+                root_run_id: root_rid,
             }),
             priority: a.priority.clone(),
             ..Default::default()
