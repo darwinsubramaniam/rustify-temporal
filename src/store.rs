@@ -14,6 +14,8 @@ pub use visibility::{
     PageToken, VisReader, VisRow, count as visibility_count, count_groups as visibility_count_groups,
     page as visibility_page,
 };
+#[path = "store_batch.rs"]
+mod batch_progress;
 
 pub struct Store {
     conn: Connection,
@@ -103,6 +105,7 @@ impl Store {
              );",
         )?;
         visibility::create(&conn)?;
+        batch_progress::create(&conn)?;
         Ok(Store {
             conn,
             pending_schedules: Default::default(),

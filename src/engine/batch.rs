@@ -866,8 +866,17 @@ pub async fn describe(svc: &Svc, r: wsv1::DescribeBatchOperationRequest) -> R<ws
         out.total_operation_count = stats.num_success + stats.num_failure;
         out.failure_operation_count = stats.num_failure;
         out.complete_operation_count = stats.num_success;
-    } else if let Some(act) = resp.pending_activities.first() {
-        let hbd: Hbd = decode_json(first_payload(&act.heartbeat_details)).unwrap_or_default();
+    } else {
+        let hbd: Hbd = match resp.pending_activities.first() {
+            Some(act) => decode_json(first_payload(&act.heartbeat_details)).unwrap_or_default(),
+            // A stopped or canceled job: the last progress its activity heartbeated.
+            None if info.status != enums::WorkflowExecutionStatus::Running as i32 => {
+                let rid = info.execution.as_ref().map(|e| e.run_id.as_str()).unwrap_or_default();
+                let saved = svc.engine.lock().store.batch_progress(&r.namespace, rid).ok().flatten();
+                saved.and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
+            }
+            None => Hbd::default(),
+        };
         out.total_operation_count = hbd.total_estimate;
         out.complete_operation_count = hbd.success_count;
         out.failure_operation_count = hbd.error_count;
@@ -1035,6 +1044,8 @@ fn command(attrs: command::command::Attributes) -> command::Command {
         C::ScheduleActivityTaskCommandAttributes(_) => T::ScheduleActivityTask,
         C::ModifyWorkflowPropertiesCommandAttributes(_) => T::ModifyWorkflowProperties,
         C::CompleteWorkflowExecutionCommandAttributes(_) => T::CompleteWorkflowExecution,
+        C::RequestCancelActivityTaskCommandAttributes(_) => T::RequestCancelActivityTask,
+        C::CancelWorkflowExecutionCommandAttributes(_) => T::CancelWorkflowExecution,
         _ => T::FailWorkflowExecution,
     };
     command::Command {
@@ -1052,12 +1063,32 @@ fn decide(t: &wsv1::PollWorkflowTaskQueueResponse) -> Vec<command::Command> {
     let events = t.history.as_ref().map(|h| h.events.as_slice()).unwrap_or_default();
     let mut input = None;
     let mut scheduled = false;
+    let mut scheduled_id = 0;
     for e in events {
         match &e.attributes {
             Some(A::WorkflowExecutionStartedEventAttributes(a)) => {
                 input = first_payload(&a.input).and_then(|p| BatchOperationInput::decode(p.data.as_slice()).ok());
             }
-            Some(A::ActivityTaskScheduledEventAttributes(_)) => scheduled = true,
+            Some(A::ActivityTaskScheduledEventAttributes(_)) => {
+                scheduled = true;
+                scheduled_id = e.event_id;
+            }
+            Some(A::WorkflowExecutionCancelRequestedEventAttributes(_)) => {
+                // The workflow's context is canceled: the SDK cancels the activity without
+                // waiting for it and the workflow ends canceled.
+                let mut cmds = vec![];
+                if scheduled {
+                    cmds.push(command(C::RequestCancelActivityTaskCommandAttributes(
+                        command::RequestCancelActivityTaskCommandAttributes {
+                            scheduled_event_id: scheduled_id,
+                        },
+                    )));
+                }
+                cmds.push(command(C::CancelWorkflowExecutionCommandAttributes(
+                    command::CancelWorkflowExecutionCommandAttributes::default(),
+                )));
+                return cmds;
+            }
             Some(A::ActivityTaskCompletedEventAttributes(a)) => {
                 let hbd: Hbd = decode_json(first_payload(&a.result)).unwrap_or_default();
                 let stats = Stats {
@@ -1215,11 +1246,17 @@ async fn run_workflow_task(svc: &Svc, ns: &str, identity: &str, t: wsv1::PollWor
         .await;
 }
 
-/// A token bucket like Go's default outgoing rate limiter (burst = rate).
+/// How long one target may take (Go's `defaultTaskTimeout`): a rate-limit wait longer than
+/// this fails at once, as Go's limiter does under the task's deadline.
+const TASK_TIMEOUT_S: f64 = 30.0;
+
+/// A token bucket like Go's default outgoing rate limiter (golang.org/x/time/rate, burst =
+/// rate): each wait reserves a token, possibly in the future; a reservation further away than
+/// the task timeout is refused without taking a token.
 struct Limiter {
     rate: f64,
     burst: f64,
-    state: tokio::sync::Mutex<(f64, Instant)>,
+    state: Mutex<(f64, Instant)>,
 }
 
 impl Limiter {
@@ -1228,22 +1265,33 @@ impl Limiter {
         Limiter {
             rate,
             burst,
-            state: tokio::sync::Mutex::new((burst, Instant::now())),
+            state: Mutex::new((burst, Instant::now())),
         }
     }
 
-    async fn wait(&self) {
-        let mut s = self.state.lock().await;
-        loop {
-            let now = Instant::now();
-            s.0 = (s.0 + now.duration_since(s.1).as_secs_f64() * self.rate).min(self.burst);
-            s.1 = now;
-            if s.0 >= 1.0 {
-                s.0 -= 1.0;
-                return;
-            }
-            tokio::time::sleep(StdDuration::from_secs_f64((1.0 - s.0) / self.rate)).await;
+    /// The delay before the reserved token, or None when it would be past the task timeout.
+    fn reserve(&self) -> Option<f64> {
+        let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let now = Instant::now();
+        let tokens = (s.0 + now.duration_since(s.1).as_secs_f64() * self.rate).min(self.burst);
+        s.0 = tokens;
+        s.1 = now;
+        let delay = if tokens >= 1.0 { 0.0 } else { (1.0 - tokens) / self.rate };
+        if !delay.is_finite() || delay > TASK_TIMEOUT_S {
+            return None;
         }
+        s.0 -= 1.0;
+        Some(delay)
+    }
+
+    async fn wait(&self) -> Result<(), OpErr> {
+        let delay = self
+            .reserve()
+            .ok_or_else(|| own("rate: Wait(n=1) would exceed context deadline"))?;
+        if delay > 0.0 {
+            tokio::time::sleep(StdDuration::from_secs_f64(delay)).await;
+        }
+        Ok(())
     }
 }
 
@@ -1314,14 +1362,18 @@ impl Job {
             if !self.running() {
                 return None;
             }
-            self.limiter.wait().await;
-            if !self.running() {
-                return None;
-            }
-            let err = match self.apply(exec.clone()).await {
-                Ok(()) => return Some(true),
-                Err(OpErr::Api(s)) if s.code() == tonic::Code::NotFound => return Some(true),
+            let err = match self.limiter.wait().await {
                 Err(e) => e,
+                Ok(()) => {
+                    if !self.running() {
+                        return None;
+                    }
+                    match self.apply(exec.clone()).await {
+                        Ok(()) => return Some(true),
+                        Err(OpErr::Api(s)) if s.code() == tonic::Code::NotFound => return Some(true),
+                        Err(e) => e,
+                    }
+                }
             };
             if err.retryable(&self.input) && attempts <= self.input.attempts_on_retryable_error {
                 attempts += 1;
@@ -1435,6 +1487,10 @@ impl Job {
         let key = g
             .resolve(&self.ns, &exec.workflow_id, &exec.run_id)
             .map_err(OpErr::Api)?;
+        // The current run may be closed, and closed runs aren't kept in memory.
+        if !g.ensure_loaded(&key).map_err(OpErr::Api)? {
+            return Err(OpErr::Api(wf_not_found(&exec.workflow_id, &exec.run_id)));
+        }
         let ex = &g.execs[&key];
         if !ex.s.is_open() {
             return Err(OpErr::Api(wf_completed_error()));
@@ -1788,7 +1844,14 @@ async fn activity_body(svc: Arc<Svc>, ns: String, t: &wsv1::PollActivityTaskQueu
                         ..Default::default()
                     }))
                     .await;
-                if r.is_err() {
+                if r.is_ok() {
+                    let data = serde_json::to_vec(&details).unwrap_or_default();
+                    let g = job.svc.engine.lock();
+                    if let Err(e) = g.store.save_batch_progress(&job.run.0, &job.run.1, &data) {
+                        tracing::error!("saving batch progress failed: {e:#}");
+                    }
+                }
+                if r.as_ref().map_or(true, |r| r.get_ref().cancel_requested) {
                     job.stopped.store(true, Ordering::Relaxed);
                     return;
                 }
@@ -1860,7 +1923,12 @@ async fn process_pages(
             match r {
                 Ok(Some(true)) => ok += 1,
                 Ok(Some(false)) => failed += 1,
-                _ => return Ok(false),
+                Ok(None) => return Ok(false),
+                // A target whose task panicked counts as failed rather than stalling the job.
+                Err(e) => {
+                    tracing::error!("batch target task failed: {e}");
+                    failed += 1;
+                }
             }
         }
         if any {
@@ -1871,7 +1939,8 @@ async fn process_pages(
             *shared.lock().unwrap_or_else(|e| e.into_inner()) = hbd.clone();
         }
         match next.as_ref() {
-            Some(t) if !t.is_empty() => {
+            // Without a query (explicit executions) there are no more pages, as in Go's fetchPage.
+            Some(t) if !t.is_empty() && !query.is_empty() => {
                 let token = t.clone();
                 page_no += 1;
                 (page, next) = fetch(job, query, token).await?;
@@ -1926,6 +1995,28 @@ mod tests {
         );
         assert_eq!(b64::encode(b"hello"), "aGVsbG8=");
         assert_eq!(b64::decode("aGVsbG8="), b"hello");
+    }
+
+    #[test]
+    fn waits_past_the_task_timeout_are_refused() {
+        for rate in [0.01, 1e-30, f64::MIN_POSITIVE] {
+            let l = Limiter::new(rate);
+            assert_eq!(l.reserve(), Some(0.0), "the burst token");
+            assert_eq!(l.reserve(), None, "the next one is too far away");
+            assert_eq!(l.reserve(), None, "a refusal takes no token");
+        }
+        let l = Limiter::new(0.1);
+        assert_eq!(l.reserve(), Some(0.0));
+        assert!(l.reserve().is_some_and(|d| (d - 10.0).abs() < 0.01));
+        assert!(
+            l.reserve().is_some_and(|d| (d - 20.0).abs() < 0.01),
+            "reservations queue up"
+        );
+        assert!(
+            l.reserve().is_some_and(|d| d <= TASK_TIMEOUT_S),
+            "just within the timeout"
+        );
+        assert_eq!(l.reserve(), None);
     }
 
     #[test]

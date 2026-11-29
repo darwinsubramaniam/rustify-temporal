@@ -25,7 +25,7 @@ history paging, delete, update-with-start, options, pause, reset), schedules
 remaining actions, results, list), workers and task queues
 (`e2e/task_queue_parity.py`, 264 steps: DescribeTaskQueue, pollers, stats, config, worker registry,
 shutdown) and visibility (`e2e/visibility_parity.py`, 408 steps: queries, errors, custom search
-attributes, paging, the older list APIs) and batch operations (`e2e/batch_parity.py`, 125 steps:
+attributes, paging, the older list APIs) and batch operations (`e2e/batch_parity.py`, 153 steps:
 every operation type, validation, limits, stop, progress, listing), all identical. Deprecated
 namespaces refuse new workflows, deleted ones refuse everything but describe and list.
 
@@ -121,7 +121,7 @@ queries, updates, children, continue-as-new, retries, cancel, terminate, history
 |---|---|---|
 | `DescribeBatchOperation` | ✅ Yes | Type, state, counts (heartbeated progress while running, final stats after), identity, reason, query, executions. |
 | `ListBatchOperations` | ✅ Yes | The namespace's batch jobs, newest first, with paging. |
-| `StartBatchOperation` | 🟡 Partial | Matches the Go server (125-step check): every workflow operation (terminate, cancel, signal, delete, reset, workflow options), selection by query, executions or target executions, its validation and errors, the 1-job-per-namespace limit, rate limit and concurrency, progress, restart. Reset-activities and activity-options batches count runs like the Go server but leave their activities unchanged (activity reset and options belong to the missing activity-control area); standalone-activity operations are refused, as by default. |
+| `StartBatchOperation` | 🟡 Partial | Matches the Go server (153-step check): every workflow operation (terminate, cancel, signal, delete, reset, workflow options), selection by query, executions or target executions, its validation and errors, the 1-job-per-namespace limit, rate limit and concurrency, progress, restart. Reset-activities and activity-options batches count runs like the Go server but leave their activities unchanged (activity reset and options belong to the missing activity-control area); standalone-activity operations are refused, as by default. |
 | `StopBatchOperation` | ✅ Yes | Terminates the job's system workflow, like the Go server; operations already made stay. |
 
 ### Nexus (0/11)

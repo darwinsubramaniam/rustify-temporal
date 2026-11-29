@@ -71,6 +71,7 @@ from temporalio.api.workflowservice.v1 import (
     ListWorkflowExecutionsRequest,
     PollWorkflowTaskQueueRequest,
     RegisterNamespaceRequest,
+    RequestCancelWorkflowExecutionRequest,
     RespondWorkflowTaskCompletedRequest,
     StartBatchOperationRequest,
     StartWorkflowExecutionRequest,
@@ -333,6 +334,10 @@ async def job_run(ns: Ns, job: str) -> dict:
 
 async def statuses(ns: Ns, wids) -> dict:
     return {w: await ns.status(w) for w in wids}
+
+
+async def count_terminated(ns: Ns, wids) -> int:
+    return sum([await ns.status(w) == "WORKFLOW_EXECUTION_STATUS_TERMINATED" for w in wids])
 
 
 # ---------------- scenarios ----------------
@@ -841,6 +846,29 @@ async def s_activity_ops(c):
         unpause_activities_operation=BatchOperationUnpauseActivities(type="act"),
     )
     out["unpause by executions: describe"] = view(await ns.wait("job-unpause-execs"))
+    # A completed workflow named without a run id: its current run is closed.
+    await ns.start("p-done", "PD")
+    await ns.terminate("p-done")
+    for name, op in [
+        ("unpause", {"unpause_activities_operation": BatchOperationUnpauseActivities(match_all=True)}),
+        ("reset", {"reset_activities_operation": BatchOperationResetActivities(match_all=True)}),
+        (
+            "options",
+            {
+                "update_activity_options_operation": BatchOperationUpdateActivityOptions(
+                    match_all=True, restore_original=True
+                )
+            },
+        ),
+    ]:
+        job = f"job-closed-{name}"
+        out[f"{name} on a closed workflow: start"] = await ns.batch(
+            job_id=job,
+            reason="closed",
+            executions=[WorkflowExecution(workflow_id="p-done"), WorkflowExecution(workflow_id="p0")],
+            **op,
+        )
+        out[f"{name} on a closed workflow: describe"] = view(await ns.wait(job))
     lb = await ns.ws.list_batch_operations(ListBatchOperationsRequest(namespace=ns.name))
     out["list"] = sorted(
         [o.job_id, short(BatchOperationState, o.state), short(BatchOperationType, o.operation_type)]
@@ -901,7 +929,7 @@ async def s_limits_and_stop(c):
     out["job run after stop"] = {k: run.get(k) for k in ("status", "terminated")}
     out["stop again"] = await ns.stop("slow")
     await asyncio.sleep(14)
-    terminated = sum(1 for i in range(n) if await ns.status(f"w{i}") == "WORKFLOW_EXECUTION_STATUS_TERMINATED")
+    terminated = await count_terminated(ns, [f"w{i}" for i in range(n)])
     out["some but not all runs terminated"] = 0 < terminated < n
     out["new job after stop"] = await ns.batch(
         job_id="after",
@@ -912,7 +940,10 @@ async def s_limits_and_stop(c):
     )
     t1 = time.time()
     d = await ns.wait("after")
-    out["new job"] = view(d)
+    # How many runs were left depends on how soon the stopped job noticed (on the Go server, at
+    # its next heartbeat): only check the new job went over all of them.
+    out["new job"] = {k: v for k, v in view(d).items() if k != "counts"}
+    out["new job covered every running run"] = d.total_operation_count == n - terminated == d.complete_operation_count
     # 2 per second after a burst of 2: the remaining runs take a while.
     out["rate limited"] = time.time() - t1 >= (n - terminated - 2) / 2 - 1
     pages, token = [], b""
@@ -944,6 +975,64 @@ async def s_deprecated_namespace(c):
     return out
 
 
+async def s_cancel_job(c):
+    """RequestCancelWorkflowExecution on a job's workflow cancels the job."""
+    ns = await Ns(c, "canceljob").ready()
+    n = 30
+    for i in range(n):
+        await ns.start(f"k{i}", "K")
+    await ns.visible("WorkflowType='K'", n)
+    out = {}
+    out["start"] = await ns.batch(
+        job_id="job",
+        reason="slowly",
+        visibility_query="WorkflowType='K'",
+        max_operations_per_second=1,
+        termination_operation=BatchOperationTermination(),
+    )
+    await asyncio.sleep(4)
+    await ns.ws.request_cancel_workflow_execution(
+        RequestCancelWorkflowExecutionRequest(
+            namespace=ns.name, workflow_execution=WorkflowExecution(workflow_id="job"), reason="cancel the job"
+        )
+    )
+    out["describe"] = view(await ns.wait("job"))
+    run = await job_run(ns, "job")
+    out["job run"] = {k: run.get(k) for k in ("status", "events")}
+    await asyncio.sleep(14)
+    terminated = await count_terminated(ns, [f"k{i}" for i in range(n)])
+    out["some but not all runs terminated"] = 0 < terminated < n
+    out["a new job can start"] = await ns.batch(
+        job_id="next",
+        reason="r",
+        visibility_query="WorkflowType='Nothing'",
+        signal_operation=BatchOperationSignal(signal="s"),
+    )
+    out["new job"] = view(await ns.wait("next"))
+    return out
+
+
+async def s_tiny_rate(c):
+    """A rate so low that the next operation is more than the 30 s task timeout away: those
+    targets fail (after their retries) instead of waiting."""
+    ns = await Ns(c, "rate").ready()
+    for i in range(10):
+        await ns.start(f"t{i}", "T")
+    await ns.visible("WorkflowType='T'", 10)
+    out = {}
+    for name, rps in [("0.01", 0.01), ("1e-30", 1e-30)]:
+        job = f"job-{name}"
+        out[f"rps {name}: start"] = await ns.batch(
+            job_id=job,
+            reason="tiny",
+            visibility_query="WorkflowType='T'",
+            max_operations_per_second=rps,
+            signal_operation=BatchOperationSignal(signal="s"),
+        )
+        out[f"rps {name}: describe"] = view(await ns.wait(job))
+    return out
+
+
 SCENARIOS = [
     s_validation,
     s_terminate_by_query,
@@ -956,6 +1045,8 @@ SCENARIOS = [
     s_bad_query_fails_job,
     s_limits_and_stop,
     s_deprecated_namespace,
+    s_cancel_job,
+    s_tiny_rate,
 ]
 
 
