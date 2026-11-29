@@ -56,6 +56,16 @@ PARTIAL = {
     "UpdateWorkerConfig": "Answers like a Go server with worker commands turned off (its default).",
     "PollWorkflowExecutionTimeSkipping": "Answers like a Go server with time skipping turned off (its default).",
     "StartBatchOperation": "Matches the Go server (153-step check): every workflow operation (terminate, cancel, signal, delete, reset, workflow options), selection by query, executions or target executions, its validation and errors, the 1-job-per-namespace limit, rate limit and concurrency, progress, restart. Reset-activities and activity-options batches count runs like the Go server but leave their activities unchanged (activity reset and options belong to the missing activity-control area); standalone-activity operations are refused, as by default.",
+    "GetWorkerBuildIdCompatibility": "Answers as the Go server does with build-id compatibility (worker versioning v0.1) at its default, off (frontend.workerVersioningDataAPIs): the namespace checks, then permission denied (99-step check). Version sets are not ported.",
+    "UpdateWorkerBuildIdCompatibility": "Answers as the Go server does with build-id compatibility (worker versioning v0.1) at its default, off (frontend.workerVersioningDataAPIs): the namespace checks, then permission denied (99-step check). Version sets are not ported.",
+    "GetWorkerVersioningRules": "Answers as the Go server does with versioning rules (worker versioning v0.2) at its default, off (frontend.workerVersioningRuleAPIs): the namespace checks, then permission denied (99-step check). Versioning rules are not ported.",
+    "UpdateWorkerVersioningRules": "Answers as the Go server does with versioning rules (worker versioning v0.2) at its default, off (frontend.workerVersioningRuleAPIs): the namespace checks, then permission denied (99-step check). Versioning rules are not ported.",
+    "GetWorkerTaskReachability": "Answers as the Go server does with worker versioning v0.1/v0.2 at its default, off (frontend.workerVersioningDataAPIs): the namespace checks, then permission denied before any request validation (99-step check). Build-id reachability is not ported.",
+    "DescribeDeployment": 'Answers as the Go server does with the pre-release Deployment API at its default, off (system.enableDeployments): the namespace checks, then unimplemented, "use Worker Deployments instead" (99-step check).',
+    "ListDeployments": 'Answers as the Go server does with the pre-release Deployment API at its default, off (system.enableDeployments): the namespace checks, then unimplemented, "use Worker Deployments instead" (99-step check).',
+    "GetCurrentDeployment": 'Answers as the Go server does with the pre-release Deployment API at its default, off (system.enableDeployments): the namespace checks, then unimplemented, "use Worker Deployments instead" (99-step check).',
+    "SetCurrentDeployment": 'Answers as the Go server does with the pre-release Deployment API at its default, off (system.enableDeployments): the namespace checks, then unimplemented, "use Worker Deployments instead" (99-step check).',
+    "GetDeploymentReachability": 'Answers as the Go server does with the pre-release Deployment API at its default, off (system.enableDeployments): the namespace checks, then unimplemented, "use Worker Deployments instead" (99-step check).',
 }
 
 # Notes for operations that match the Go server.
@@ -176,6 +186,10 @@ p("shutdown) and visibility (`e2e/visibility_parity.py`, 408 steps: queries, err
 p("attributes, paging, the older list APIs) and batch operations (`e2e/batch_parity.py`, 153 steps:")
 p("every operation type, validation, limits, stop, progress, listing), all identical. Deprecated")
 p("namespaces refuse new workflows, deleted ones refuse everything but describe and list.\n")
+p("The 10 deprecated worker-versioning operations (build-id compatibility, versioning rules, the")
+p("pre-release Deployment API) answer as the Go server does with those features at their production")
+p("defaults, off (`e2e/versioning_legacy_parity.py`, 99 steps, run with the Go server's dynamic config")
+p("overridden by `e2e/versioning_legacy_parity.dynamicconfig.yaml`).\n")
 p("Everything a worker needs to run workflows (start, workflow and activity tasks, timers, signals,")
 p("queries, updates, children, continue-as-new, retries, cancel, terminate, history) is in the ✅ and 🟡 rows.\n")
 

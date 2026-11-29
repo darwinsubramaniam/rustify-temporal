@@ -42,6 +42,7 @@ client = await Client.connect("127.0.0.1:7233", namespace="default")
 | Durability | every change is written to SQLite in one transaction; open runs, timers, queued tasks and activity retries are restored after a restart |
 | Visibility | list, count (with `GROUP BY ExecutionStatus`), scan, list open/closed, `GetSearchAttributes`; the Go SQL visibility query language with the same results and errors as the Go server (408 side-by-side steps): system and custom search attributes, `AND`/`OR`/`NOT`, `BETWEEN`, `IN`, `STARTS_WITH`, `IS NULL`, `NOW() - '1h'`, Text and KeywordList matching, paging; custom search attribute aliases set with `UpdateNamespace` and checked at start |
 | Batch operations | start, stop, describe, list, same behaviour as the Go server (153 side-by-side steps): terminate, cancel, signal, delete, reset and workflow-options batches over a visibility query or a list of executions, the Go validation and errors, one running job per namespace, rate limit (`max_operations_per_second`, at most 50/s) and concurrency, progress counts, stop; jobs are system workflows like on the Go server and carry on after a restart |
+| Deprecated worker versioning | the 10 deprecated operations (build-id compatibility, versioning rules, the pre-release Deployment API) answer as the Go server does with those features at their production defaults, off (99 side-by-side steps): its namespace checks, then permission denied or unimplemented |
 | Other | gRPC health service, gzip compression, `GetSystemInfo`, `GetClusterInfo` |
 
 ## Not yet
@@ -54,7 +55,7 @@ These answer with a clear error (`unimplemented` or `invalid argument`) instead 
 
 - Cron schedules on workflows (`cron_schedule`; the Schedules API is supported)
 - Nexus operations and update completion callbacks
-- Worker versioning / deployments, eager workflow start
+- Worker versioning / deployments (the deprecated build-id, rules and pre-release Deployment operations answer as on a Go server with them off, their default), eager workflow start
 - Archival, retention clean-up (closed runs are kept)
 - Batch reset-activities and activity-options operations leave activities unchanged (activity pause, reset and options are missing); standalone-activity batches are refused, as by default on the Go server
 - `ORDER BY` in visibility queries (refused, as by the Go server's SQL visibility store)
@@ -141,6 +142,7 @@ cargo test                                         # unit tests
 ./scripts/namespace-parity.sh e2e/running_parity.py # history paging, delete, update-with-start, options, reset
 ./scripts/namespace-parity.sh e2e/schedule_parity.py # schedules: specs, triggers, backfills, overlap policies
 ./scripts/namespace-parity.sh e2e/visibility_parity.py # visibility queries, errors, custom search attributes, paging
+./scripts/namespace-parity.sh e2e/versioning_legacy_parity.py # deprecated worker versioning, Go server with it off
 ./scripts/sync-protos.sh --check                    # proto/ still matches the Go server's contract
 ```
 
@@ -149,6 +151,11 @@ Before your first push, run `just setup` (or `./scripts/install-hooks.sh`) once 
 (rustfmt, ruff format, gofmt, clippy) and prints the command that fixes it. It covers every git
 worktree of the clone. `git push --no-verify` skips it once. `just fmt` formats everything and
 `just check` runs the same checks without pushing.
+
+A parity script that needs the Go server's dynamic config changed ships the overrides next to it
+(`e2e/<name>.dynamicconfig.yaml`, e.g. `e2e/versioning_legacy_parity.dynamicconfig.yaml`, which turns
+the deprecated worker-versioning features back off); `GO_DYNAMIC_CONFIG=FILE` picks a file by hand.
+Every other script runs the Go server with its development config unchanged.
 
 `scripts/e2e.sh` builds the server, runs the Python suite (it starts its own server, including a
 restart to check durability), then the Go checks. It needs `uv` and `go`.
