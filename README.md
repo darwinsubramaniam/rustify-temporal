@@ -38,9 +38,10 @@ client = await Client.connect("127.0.0.1:7233", namespace="default")
 | Queries | ride along on the next workflow task, or go to a worker as a query-only task; reject conditions |
 | Schedules | create, describe, update, patch, delete, list/count, matching times, same behaviour as the Go server (224 side-by-side steps): calendar, cron-string and interval specs with time zones, DST, exclusions, start/end times and the Go server's deterministic jitter; catchup window, overlap policies (skip, buffer one/all, cancel/terminate other, allow all), pause and pause on failure, remaining actions, triggers, backfills, recent and future actions, last completion result; restored after a restart |
 | Updates | `UpdateWorkflowExecution` / `PollWorkflowExecutionUpdate`, same behaviour as the Go server (101 side-by-side steps): validators and rejections that leave no history, speculative workflow tasks, wait for accepted or completed, update-id dedupe, in-flight and total limits, aborts when the workflow closes or continues as new |
+| Workers and task queues | same behaviour as the Go server (264 side-by-side steps): `DescribeTaskQueue` in legacy and enhanced modes (pollers, backlog stats by priority, effective rate limits, config), `ListTaskQueuePartitions`, `UpdateTaskQueueConfig` (rate limits and fairness weights, persisted; reported, not yet enforced), the worker registry (`RecordWorkerHeartbeat`, `ListWorkers` / `CountWorkers` with the Go server's query language, `DescribeWorker`), `ShutdownWorker` (ends and refuses the worker's polls); tasks are handed out by priority |
 | Durability | every change is written to SQLite in one transaction; open runs, timers, queued tasks and activity retries are restored after a restart |
 | Visibility | `ListWorkflowExecutions` / `CountWorkflowExecutions` with `WorkflowId`, `RunId`, `WorkflowType`, `TaskQueue`, `ExecutionStatus` filters joined with `AND` (`=` and `!=`) |
-| Other | gRPC health service, gzip compression, `GetSystemInfo`, `GetClusterInfo`, `DescribeTaskQueue` (pollers) |
+| Other | gRPC health service, gzip compression, `GetSystemInfo`, `GetClusterInfo` |
 
 ## Not yet
 
@@ -133,6 +134,12 @@ cargo test                                         # unit tests
 ./scripts/namespace-parity.sh e2e/schedule_parity.py # schedules: specs, triggers, backfills, overlap policies
 ./scripts/sync-protos.sh --check                    # proto/ still matches the Go server's contract
 ```
+
+Before your first push, run `just setup` (or `./scripts/install-hooks.sh`) once per clone. It makes git use
+`.githooks/`, whose pre-push hook refuses a push that CI's format and lint jobs would fail
+(rustfmt, ruff format, gofmt, clippy) and prints the command that fixes it. It covers every git
+worktree of the clone. `git push --no-verify` skips it once. `just fmt` formats everything and
+`just check` runs the same checks without pushing.
 
 `scripts/e2e.sh` builds the server, runs the Python suite (it starts its own server, including a
 restart to check durability), then the Go checks. It needs `uv` and `go`.

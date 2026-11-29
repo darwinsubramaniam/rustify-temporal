@@ -24,7 +24,7 @@ impl Inner {
         identity: &str,
     ) -> R<Option<wsv1::PollActivityTaskQueueResponse>> {
         loop {
-            let t = match self.queue(ns, queue, QKind::Activity).tasks.pop_front() {
+            let t = match self.pop_task(ns, queue, QKind::Activity) {
                 Some(t) => t,
                 None => return Ok(None),
             };

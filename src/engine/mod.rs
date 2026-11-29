@@ -4,6 +4,7 @@
 
 pub mod activity;
 pub mod events;
+pub mod matching;
 pub mod namespace;
 mod query;
 mod replay;
@@ -14,6 +15,7 @@ mod timers;
 pub mod update;
 pub mod visibility;
 mod wft;
+pub mod workers;
 mod workflow;
 
 use std::cmp::{Ordering, Reverse};
@@ -109,6 +111,8 @@ pub struct Queue {
     pub tasks: VecDeque<TaskRef>,
     pub notify: Arc<Notify>,
     pub pollers: HashMap<String, i64>,
+    /// Poller details, backlog stats and rates (see [`matching`]).
+    pub info: matching::QueueInfo,
 }
 
 #[derive(Clone, Debug)]
@@ -245,6 +249,8 @@ pub struct Inner {
     /// Schedules by (namespace, schedule id), and what wakes the schedule loop.
     pub schedules: HashMap<(String, String), schedule::Sched>,
     pub schedule_notify: Arc<Notify>,
+    /// Task queue configuration, the worker registry and DescribeTaskQueue caches.
+    pub tq: matching::TqState,
 }
 
 pub struct Engine {
@@ -270,8 +276,10 @@ impl Engine {
             defer_update_abort: false,
             schedules: HashMap::new(),
             schedule_notify: Arc::new(Notify::new()),
+            tq: Default::default(),
         };
         inner.recover()?;
+        inner.load_task_queue_configs()?;
         Ok(Arc::new(Engine {
             inner: Mutex::new(inner),
             timer_notify,
@@ -547,9 +555,8 @@ impl Inner {
     }
 
     pub fn enqueue(&mut self, ns: &str, name: &str, kind: QKind, t: TaskRef) {
-        let q = self.queue(ns, name, kind);
-        q.tasks.push_back(t);
-        q.notify.notify_waiters();
+        self.note_enqueued(ns, name, kind, t);
+        self.queue(ns, name, kind).notify.notify_waiters();
     }
 
     // ---------- timers ----------

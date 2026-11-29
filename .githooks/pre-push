@@ -1,0 +1,36 @@
+#!/usr/bin/env bash
+# Refuse a push that CI's format and lint jobs would fail: rustfmt, ruff format, gofmt, clippy.
+# Install with scripts/install-hooks.sh. Bypass once with: git push --no-verify
+set -uo pipefail
+cd "$(git rev-parse --show-toplevel)" || exit 1
+export PATH="${CARGO_HOME:-$HOME/.cargo}/bin:$PATH"
+
+failed=()
+step() {
+  local name="$1"
+  shift
+  echo "pre-push: $name"
+  if ! "$@"; then failed+=("$name"); fi
+}
+
+gofmt_check() {
+  local out
+  out=$(gofmt -l e2e-go bench) || return 1
+  if [ -n "$out" ]; then
+    echo "Not gofmt-formatted (fix: gofmt -w e2e-go bench):"
+    echo "$out"
+    return 1
+  fi
+}
+
+step "rustfmt (fix: cargo fmt)" cargo fmt --check
+step "ruff format (fix: uvx ruff format e2e bench scripts)" uvx ruff format --check e2e bench scripts
+step "gofmt" gofmt_check
+step "clippy" cargo clippy --locked --all-targets --quiet -- -D warnings
+
+if [ ${#failed[@]} -gt 0 ]; then
+  echo
+  echo "pre-push: refusing to push; failed:"
+  printf '  - %s\n' "${failed[@]}"
+  exit 1
+fi

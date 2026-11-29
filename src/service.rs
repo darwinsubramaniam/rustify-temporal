@@ -6,6 +6,7 @@ use std::time::Duration as StdDuration;
 use tonic::{Request, Response, Status};
 
 use crate::engine::activity::ActEnd;
+use crate::engine::matching::PollerMeta;
 use crate::engine::namespace::{ALLOW_DEFAULT, ALLOW_START};
 use crate::engine::update::{Reached, UPDATE_LONG_POLL_MS, wait_stage};
 use crate::engine::visibility::HistTok;
@@ -34,6 +35,25 @@ fn grpc_timeout<T>(r: &Request<T>) -> Option<StdDuration> {
         "n" => StdDuration::from_nanos(n),
         _ => return None,
     })
+}
+
+/// The Go frontend's checks before a poll: the namespace (its interceptor runs first), then the
+/// long-poll deadline (common.ValidateLongPollContextTimeout) and the identity length.
+fn check_long_poll(engine: &Engine, ns: &str, deadline: Option<StdDuration>, identity: &str) -> R<()> {
+    engine.lock().check_matching_ns(ns)?;
+    match deadline {
+        None => return Err(invalid("Context timeout is not set.")),
+        // Go compares the time left when the handler runs; a client asking for exactly 2 s has
+        // less than that left by then.
+        Some(d) if d <= StdDuration::from_secs(2) => {
+            return Err(Status::failed_precondition("Context timeout is too short."));
+        }
+        _ => {}
+    }
+    if identity.len() > crate::engine::matching::MAX_ID_LENGTH {
+        return Err(invalid("Identity length exceeds limit."));
+    }
+    Ok(())
 }
 
 fn exec_of(e: &Option<common::WorkflowExecution>) -> (String, String) {
@@ -1033,8 +1053,9 @@ impl WorkflowService for Svc {
         req: Request<wsv1::PollWorkflowTaskQueueRequest>,
     ) -> Res<wsv1::PollWorkflowTaskQueueResponse> {
         let timeout = poll_timeout_ms(grpc_timeout(&req), LONG_POLL_MS);
+        let deadline = grpc_timeout(&req);
         let r = req.into_inner();
-        self.check_ns(&r.namespace, ALLOW_DEFAULT)?;
+        check_long_poll(&self.engine, &r.namespace, deadline, &r.identity)?;
         let name = r.task_queue.as_ref().map(|t| t.name.clone()).unwrap_or_default();
         if name.is_empty() {
             return Err(invalid("TaskQueue is not set on request."));
@@ -1045,18 +1066,36 @@ impl WorkflowService for Svc {
                 r.binary_checksum
             )));
         }
+        let meta = PollerMeta {
+            rate_per_second: None,
+            worker_version_capabilities: r.worker_version_capabilities.clone(),
+            deployment_options: r.deployment_options.clone(),
+        };
+        let key = r.worker_instance_key.clone();
+        if self.engine.lock().tq.worker_shut_down(&key) {
+            return Ok(Response::new(Default::default()));
+        }
         let got = self
             .engine
             .long_poll(
                 timeout,
                 |i| {
-                    let q = i.queue(&r.namespace, &name, QKind::Workflow);
-                    q.pollers.insert(r.identity.clone(), now_ms());
-                    Ok(q.notify.clone())
+                    if !i.tq.worker_shut_down(&key) {
+                        i.note_poll(&r.namespace, &name, QKind::Workflow, &r.identity, meta.clone());
+                    }
+                    Ok(i.queue(&r.namespace, &name, QKind::Workflow).notify.clone())
                 },
-                |i| i.take_wft(&r.namespace, &name, &r.identity),
+                |i| {
+                    if i.tq.worker_shut_down(&key) {
+                        return Ok(Some(Default::default()));
+                    }
+                    i.take_wft(&r.namespace, &name, &r.identity)
+                },
             )
             .await?;
+        self.engine
+            .lock()
+            .poll_ended(&r.namespace, &name, QKind::Workflow, &r.identity, &key, meta);
         Ok(Response::new(got.unwrap_or_default()))
     }
 
@@ -1164,25 +1203,44 @@ impl WorkflowService for Svc {
         req: Request<wsv1::PollActivityTaskQueueRequest>,
     ) -> Res<wsv1::PollActivityTaskQueueResponse> {
         let timeout = poll_timeout_ms(grpc_timeout(&req), LONG_POLL_MS);
+        let deadline = grpc_timeout(&req);
         let r = req.into_inner();
-        self.check_ns(&r.namespace, ALLOW_DEFAULT)?;
+        check_long_poll(&self.engine, &r.namespace, deadline, &r.identity)?;
         let name = r.task_queue.as_ref().map(|t| t.name.clone()).unwrap_or_default();
         if name.is_empty() {
             return Err(invalid("TaskQueue is not set on request."));
         }
         self.engine.lock().ns_id(&r.namespace)?;
+        let meta = PollerMeta {
+            rate_per_second: r.task_queue_metadata.as_ref().and_then(|m| m.max_tasks_per_second),
+            worker_version_capabilities: r.worker_version_capabilities.clone(),
+            deployment_options: r.deployment_options.clone(),
+        };
+        let key = r.worker_instance_key.clone();
+        if self.engine.lock().tq.worker_shut_down(&key) {
+            return Ok(Response::new(Default::default()));
+        }
         let got = self
             .engine
             .long_poll(
                 timeout,
                 |i| {
-                    let q = i.queue(&r.namespace, &name, QKind::Activity);
-                    q.pollers.insert(r.identity.clone(), now_ms());
-                    Ok(q.notify.clone())
+                    if !i.tq.worker_shut_down(&key) {
+                        i.note_poll(&r.namespace, &name, QKind::Activity, &r.identity, meta.clone());
+                    }
+                    Ok(i.queue(&r.namespace, &name, QKind::Activity).notify.clone())
                 },
-                |i| i.take_activity(&r.namespace, &name, &r.identity),
+                |i| {
+                    if i.tq.worker_shut_down(&key) {
+                        return Ok(Some(Default::default()));
+                    }
+                    i.take_activity(&r.namespace, &name, &r.identity)
+                },
             )
             .await?;
+        self.engine
+            .lock()
+            .poll_ended(&r.namespace, &name, QKind::Activity, &r.identity, &key, meta);
         Ok(Response::new(got.unwrap_or_default()))
     }
 
@@ -1304,35 +1362,43 @@ impl WorkflowService for Svc {
         r: Request<wsv1::DescribeTaskQueueRequest>,
     ) -> Res<wsv1::DescribeTaskQueueResponse> {
         let r = r.into_inner();
-        self.check_ns(&r.namespace, ALLOW_DEFAULT)?;
-        let name = r.task_queue.as_ref().map(|t| t.name.clone()).unwrap_or_default();
-        let kind = if r.task_queue_type == enums::TaskQueueType::Activity as i32 {
-            QKind::Activity
-        } else {
-            QKind::Workflow
-        };
         let mut g = self.engine.lock();
-        g.ns_id(&r.namespace)?;
-        let cutoff = now_ms() - 5 * 60_000;
-        let pollers = g
-            .queue(&r.namespace, &name, kind)
-            .pollers
-            .iter()
-            .filter(|(_, t)| **t >= cutoff)
-            .map(|(id, t)| taskqueue::PollerInfo {
-                identity: id.clone(),
-                last_access_time: Some(ts_from_ms(*t)),
-                ..Default::default()
-            })
-            .collect();
-        Ok(Response::new(wsv1::DescribeTaskQueueResponse {
-            pollers,
-            ..Default::default()
-        }))
+        g.check_matching_ns(&r.namespace)?;
+        Ok(Response::new(g.describe_task_queue(r)?))
+    }
+
+    async fn list_task_queue_partitions(
+        &self,
+        r: Request<wsv1::ListTaskQueuePartitionsRequest>,
+    ) -> Res<wsv1::ListTaskQueuePartitionsResponse> {
+        let host = r
+            .local_addr()
+            .map(|a| a.to_string())
+            .unwrap_or_else(|| "127.0.0.1".into());
+        let r = r.into_inner();
+        let mut g = self.engine.lock();
+        g.check_matching_ns(&r.namespace)?;
+        Ok(Response::new(g.list_task_queue_partitions(r, &host)?))
+    }
+
+    async fn update_task_queue_config(
+        &self,
+        r: Request<wsv1::UpdateTaskQueueConfigRequest>,
+    ) -> Res<wsv1::UpdateTaskQueueConfigResponse> {
+        let r = r.into_inner();
+        let mut g = self.engine.lock();
+        g.check_matching_ns(&r.namespace)?;
+        Ok(Response::new(g.update_task_queue_config(r)?))
     }
 
     async fn shutdown_worker(&self, r: Request<wsv1::ShutdownWorkerRequest>) -> Res<wsv1::ShutdownWorkerResponse> {
-        self.check_ns(&r.get_ref().namespace, ALLOW_DEFAULT)?;
+        let r = r.into_inner();
+        let mut g = self.engine.lock();
+        g.check_matching_ns(&r.namespace)?;
+        g.shutdown_worker_polls(&r);
+        if let Some(hb) = r.worker_heartbeat {
+            g.tq.workers.record(&r.namespace, vec![hb]);
+        }
         Ok(Response::new(wsv1::ShutdownWorkerResponse::default()))
     }
 
@@ -1340,7 +1406,93 @@ impl WorkflowService for Svc {
         &self,
         r: Request<wsv1::RecordWorkerHeartbeatRequest>,
     ) -> Res<wsv1::RecordWorkerHeartbeatResponse> {
-        self.check_ns(&r.get_ref().namespace, ALLOW_DEFAULT)?;
+        let r = r.into_inner();
+        let mut g = self.engine.lock();
+        g.check_matching_ns(&r.namespace)?;
+        g.tq.workers.record(&r.namespace, r.worker_heartbeat);
         Ok(Response::new(wsv1::RecordWorkerHeartbeatResponse::default()))
+    }
+
+    async fn list_workers(&self, r: Request<wsv1::ListWorkersRequest>) -> Res<wsv1::ListWorkersResponse> {
+        use crate::proto::temporal::api::worker::v1 as worker_pb;
+        let r = r.into_inner();
+        self.engine.lock().check_matching_ns(&r.namespace)?;
+        // Parsing needs no engine state: keep it out of the lock.
+        let q = crate::engine::workers::parse(&r.query)?;
+        let mut g = self.engine.lock();
+        let (hbs, next_page_token) = g.tq.workers.list(&r.namespace, &r, q.as_ref())?;
+        #[allow(deprecated)]
+        Ok(Response::new(wsv1::ListWorkersResponse {
+            workers: hbs.iter().map(crate::engine::workers::list_info).collect(),
+            workers_info: hbs
+                .into_iter()
+                .map(|hb| worker_pb::WorkerInfo {
+                    worker_heartbeat: Some(hb),
+                })
+                .collect(),
+            next_page_token,
+        }))
+    }
+
+    async fn count_workers(&self, r: Request<wsv1::CountWorkersRequest>) -> Res<wsv1::CountWorkersResponse> {
+        let r = r.into_inner();
+        self.engine.lock().check_matching_ns(&r.namespace)?;
+        let q = crate::engine::workers::parse(&r.query)?;
+        let count = self
+            .engine
+            .lock()
+            .tq
+            .workers
+            .count(&r.namespace, q.as_ref(), r.include_system_workers);
+        Ok(Response::new(wsv1::CountWorkersResponse { count }))
+    }
+
+    async fn describe_worker(&self, r: Request<wsv1::DescribeWorkerRequest>) -> Res<wsv1::DescribeWorkerResponse> {
+        use crate::proto::temporal::api::worker::v1 as worker_pb;
+        let r = r.into_inner();
+        let mut g = self.engine.lock();
+        g.check_matching_ns(&r.namespace)?;
+        let id = g.ns_id(&r.namespace)?;
+        let hb = g.tq.workers.describe(&r.namespace, &id, &r.worker_instance_key)?;
+        Ok(Response::new(wsv1::DescribeWorkerResponse {
+            worker_info: Some(worker_pb::WorkerInfo {
+                worker_heartbeat: Some(hb),
+            }),
+        }))
+    }
+
+    async fn fetch_worker_config(
+        &self,
+        r: Request<wsv1::FetchWorkerConfigRequest>,
+    ) -> Res<wsv1::FetchWorkerConfigResponse> {
+        // Worker commands are off on the Go server by default (frontend.WorkerCommandsEnabled).
+        self.engine.lock().check_matching_ns(&r.get_ref().namespace)?;
+        Err(Status::unimplemented("FetchWorkerConfig command is not enabled."))
+    }
+
+    async fn update_worker_config(
+        &self,
+        r: Request<wsv1::UpdateWorkerConfigRequest>,
+    ) -> Res<wsv1::UpdateWorkerConfigResponse> {
+        self.engine.lock().check_matching_ns(&r.get_ref().namespace)?;
+        Err(Status::unimplemented("UpdateWorkerConfig command is not enabled."))
+    }
+
+    async fn poll_workflow_execution_time_skipping(
+        &self,
+        r: Request<wsv1::PollWorkflowExecutionTimeSkippingRequest>,
+    ) -> Res<wsv1::PollWorkflowExecutionTimeSkippingResponse> {
+        // Time skipping is off on the Go server by default (system.workflowTimeSkippingEnabled).
+        let r = r.into_inner();
+        self.engine.lock().check_matching_ns(&r.namespace)?;
+        if r.workflow_execution.as_ref().is_some_and(|e| !e.run_id.is_empty()) {
+            return Err(invalid(
+                "polling workflow execution time skipping for a specific run ID is not supported",
+            ));
+        }
+        valid_execution(&r.workflow_execution)?;
+        Err(Status::permission_denied(
+            "workflow time skipping is not enabled for the namespace",
+        ))
     }
 }

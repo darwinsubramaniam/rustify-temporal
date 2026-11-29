@@ -21,7 +21,7 @@ impl Inner {
         identity: &str,
     ) -> R<Option<wsv1::PollWorkflowTaskQueueResponse>> {
         loop {
-            let t = match self.queue(ns, queue, QKind::Workflow).tasks.pop_front() {
+            let t = match self.pop_task(ns, queue, QKind::Workflow) {
                 Some(t) => t,
                 None => return Ok(None),
             };
@@ -126,7 +126,7 @@ impl Inner {
             stt: now,
             ..Default::default()
         };
-        let backlog = self.queue(&key.0, queue, QKind::Workflow).tasks.len() as i64;
+        let backlog = self.backlog_len(&key.0, queue, QKind::Workflow) as i64;
         let resp = wsv1::PollWorkflowTaskQueueResponse {
             task_token: token.encode(),
             workflow_execution: Some(common::WorkflowExecution {

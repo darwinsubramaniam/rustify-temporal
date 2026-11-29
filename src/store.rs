@@ -23,6 +23,9 @@ pub struct SaveItem<'a> {
     pub is_current: bool,
 }
 
+/// A stored task queue configuration: (namespace, task queue, type, clock in ms, encoded config).
+pub type TaskQueueConfigRow = (String, String, i32, i64, Vec<u8>);
+
 /// Visibility filter: column = value pairs joined with AND.
 #[derive(Default, Debug, Clone)]
 pub struct ListFilter {
@@ -78,6 +81,17 @@ impl Store {
                 schedule_id TEXT NOT NULL,
                 data        BLOB NOT NULL,
                 PRIMARY KEY (namespace, schedule_id)
+             );",
+        )?;
+        // Task queue configuration (UpdateTaskQueueConfig), per task queue family and type.
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS task_queue_configs (
+                namespace  TEXT NOT NULL,
+                task_queue TEXT NOT NULL,
+                task_type  INTEGER NOT NULL,
+                clock_ms   INTEGER NOT NULL,
+                config     BLOB NOT NULL,
+                PRIMARY KEY (namespace, task_queue, task_type)
              );",
         )?;
         Ok(Store {
@@ -299,5 +313,25 @@ impl Store {
         let (w, args) = Self::where_clause(ns, f);
         let sql = format!("SELECT COUNT(*) FROM executions WHERE {w}");
         Ok(self.conn.query_row(&sql, params_from_iter(args.iter()), |r| r.get(0))?)
+    }
+
+    pub fn save_task_queue_config(&self, ns: &str, tq: &str, task_type: i32, clock_ms: i64, data: &[u8]) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO task_queue_configs(namespace, task_queue, task_type, clock_ms, config)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(namespace, task_queue, task_type)
+             DO UPDATE SET clock_ms = excluded.clock_ms, config = excluded.config",
+            params![ns, tq, task_type, clock_ms, data],
+        )?;
+        Ok(())
+    }
+
+    /// Every task queue configuration: (namespace, task queue, type, clock, encoded config).
+    pub fn load_task_queue_configs(&self) -> Result<Vec<TaskQueueConfigRow>> {
+        let mut st = self
+            .conn
+            .prepare("SELECT namespace, task_queue, task_type, clock_ms, config FROM task_queue_configs")?;
+        let rows = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))?;
+        Ok(rows.collect::<Result<Vec<_>, _>>()?)
     }
 }
