@@ -13,7 +13,7 @@ response shape, including the ones that answer *unimplemented*.
 
 | API | Operations | ✅ Yes | 🟡 Partial | ❌ No |
 |---|---|---|---|---|
-| WorkflowService (what SDKs and the CLI use) | 123 | 38 | 26 | 59 |
+| WorkflowService (what SDKs and the CLI use) | 123 | 41 | 27 | 55 |
 | OperatorService (search attributes, clusters, Nexus endpoints) | 15 | 0 | 0 | 15 |
 | AdminService (internal: tdbg, replication, DLQ tools) | 50 | 0 | 0 | 50 |
 
@@ -25,7 +25,8 @@ history paging, delete, update-with-start, options, pause, reset), schedules
 remaining actions, results, list), workers and task queues
 (`e2e/task_queue_parity.py`, 264 steps: DescribeTaskQueue, pollers, stats, config, worker registry,
 shutdown) and visibility (`e2e/visibility_parity.py`, 408 steps: queries, errors, custom search
-attributes, paging, the older list APIs), all identical. Deprecated
+attributes, paging, the older list APIs) and batch operations (`e2e/batch_parity.py`, 125 steps:
+every operation type, validation, limits, stop, progress, listing), all identical. Deprecated
 namespaces refuse new workflows, deleted ones refuse everything but describe and list.
 
 Everything a worker needs to run workflows (start, workflow and activity tasks, timers, signals,
@@ -114,14 +115,14 @@ queries, updates, children, continue-as-new, retries, cancel, terminate, history
 | `PatchSchedule` | ✅ Yes | Trigger (fixed or current time), backfills (ten per pass), pause and unpause, as on the Go server (224-step check). |
 | `UpdateSchedule` | 🟡 Partial | Matches the Go server (224-step check): conflict tokens, policy and spec changes, memo updates refused as for workflow-backed schedules. Search attributes are not checked against registered ones. |
 
-### Batch operations (0/4)
+### Batch operations (4/4)
 
 | Operation | rustify | Notes |
 |---|---|---|
-| `DescribeBatchOperation` | ❌ No |  |
-| `ListBatchOperations` | ❌ No |  |
-| `StartBatchOperation` | ❌ No |  |
-| `StopBatchOperation` | ❌ No |  |
+| `DescribeBatchOperation` | ✅ Yes | Type, state, counts (heartbeated progress while running, final stats after), identity, reason, query, executions. |
+| `ListBatchOperations` | ✅ Yes | The namespace's batch jobs, newest first, with paging. |
+| `StartBatchOperation` | 🟡 Partial | Matches the Go server (125-step check): every workflow operation (terminate, cancel, signal, delete, reset, workflow options), selection by query, executions or target executions, its validation and errors, the 1-job-per-namespace limit, rate limit and concurrency, progress, restart. Reset-activities and activity-options batches count runs like the Go server but leave their activities unchanged (activity reset and options belong to the missing activity-control area); standalone-activity operations are refused, as by default. |
+| `StopBatchOperation` | ✅ Yes | Terminates the job's system workflow, like the Go server; operations already made stay. |
 
 ### Nexus (0/11)
 
@@ -311,7 +312,7 @@ Used by `tdbg`, `temporal operator` admin commands and replication. Served with 
 | gzip compression | ✅ | ✅ Yes | zstd not enabled. |
 | HTTP/JSON API (grpc-gateway) | ✅ | ❌ No |  |
 | Temporal Web UI | ✅ | ❌ No | The UI needs many missing operations. |
-| Temporal CLI | ✅ | 🟡 Partial | Workflow start/signal/query/describe/list/terminate/cancel should work; schedules, batch, operator and admin commands don't. Not yet tested. |
+| Temporal CLI | ✅ | 🟡 Partial | Workflow start/signal/query/describe/list/terminate/cancel should work; schedules, operator and admin commands don't. Not yet tested. |
 | Payload and history size limits | ✅ Enforced, warns and terminates | ✅ Yes | 2 MB payloads; 50 MB or 51,200-event histories terminate (Go defaults). |
 | Official SDK compatibility | All SDKs | 🟡 Partial | Python SDK 1.36.1 (28 scenarios) and Go SDK 1.51.0 tested; Java, TypeScript, .NET, Ruby untested. |
 

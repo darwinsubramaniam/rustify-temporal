@@ -3,6 +3,7 @@
 //! server-side timers (user timers, task timeouts, retries, run timeouts).
 
 pub mod activity;
+pub mod batch;
 pub mod events;
 pub mod listing;
 pub mod matching;

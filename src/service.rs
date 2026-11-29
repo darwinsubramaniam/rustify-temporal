@@ -6,6 +6,7 @@ use std::time::Duration as StdDuration;
 use tonic::{Request, Response, Status};
 
 use crate::engine::activity::ActEnd;
+use crate::engine::batch;
 use crate::engine::listing;
 use crate::engine::matching::PollerMeta;
 use crate::engine::namespace::{ALLOW_DEFAULT, ALLOW_START};
@@ -315,6 +316,14 @@ impl Svc {
         self.engine.lock().check_ns(ns, allowed)
     }
 
+    /// The Go namespace validator, as the batch operations see it.
+    fn check_ns_if_set(&self, ns: &str) -> R<()> {
+        if ns.is_empty() {
+            return Err(invalid("Namespace is empty."));
+        }
+        self.check_ns(ns, ALLOW_DEFAULT)
+    }
+
     /// Same, for operations that carry the namespace in their task token.
     fn check_token_ns(&self, token: &[u8]) -> R<()> {
         let t = TaskToken::decode(token)?;
@@ -430,7 +439,7 @@ impl WorkflowService for Svc {
     ) -> Res<wsv1::SignalWorkflowExecutionResponse> {
         let r = r.into_inner();
         self.check_ns(&r.namespace, ALLOW_DEFAULT)?;
-        let (wid, rid) = exec_of(&r.workflow_execution);
+        let (wid, rid) = valid_execution(&r.workflow_execution)?;
         self.engine.op(|i| {
             let key = i.resolve(&r.namespace, &wid, &rid)?;
             i.signal_key(
@@ -466,7 +475,7 @@ impl WorkflowService for Svc {
     ) -> Res<wsv1::TerminateWorkflowExecutionResponse> {
         let r = r.into_inner();
         self.check_ns(&r.namespace, ALLOW_DEFAULT)?;
-        let (wid, rid) = exec_of(&r.workflow_execution);
+        let (wid, rid) = valid_execution(&r.workflow_execution)?;
         self.engine.op(|i| {
             let key = i.resolve(&r.namespace, &wid, &rid)?;
             i.terminate_key(&key, &r.reason, r.details, &r.identity)
@@ -480,7 +489,7 @@ impl WorkflowService for Svc {
     ) -> Res<wsv1::RequestCancelWorkflowExecutionResponse> {
         let r = r.into_inner();
         self.check_ns(&r.namespace, ALLOW_DEFAULT)?;
-        let (wid, rid) = exec_of(&r.workflow_execution);
+        let (wid, rid) = valid_execution(&r.workflow_execution)?;
         self.engine.op(|i| {
             let key = i.resolve(&r.namespace, &wid, &rid)?;
             i.request_cancel_key(&key, &r.reason, &r.identity, None)
@@ -1562,5 +1571,45 @@ impl WorkflowService for Svc {
         Err(Status::permission_denied(
             "workflow time skipping is not enabled for the namespace",
         ))
+    }
+
+    // ---------------- batch operations ----------------
+
+    async fn start_batch_operation(
+        &self,
+        r: Request<wsv1::StartBatchOperationRequest>,
+    ) -> Res<wsv1::StartBatchOperationResponse> {
+        let r = r.into_inner();
+        self.check_ns_if_set(&r.namespace)?;
+        batch::start(self, r).await?;
+        Ok(Response::new(wsv1::StartBatchOperationResponse::default()))
+    }
+
+    async fn stop_batch_operation(
+        &self,
+        r: Request<wsv1::StopBatchOperationRequest>,
+    ) -> Res<wsv1::StopBatchOperationResponse> {
+        let r = r.into_inner();
+        self.check_ns_if_set(&r.namespace)?;
+        batch::stop(self, r).await?;
+        Ok(Response::new(wsv1::StopBatchOperationResponse::default()))
+    }
+
+    async fn describe_batch_operation(
+        &self,
+        r: Request<wsv1::DescribeBatchOperationRequest>,
+    ) -> Res<wsv1::DescribeBatchOperationResponse> {
+        let r = r.into_inner();
+        self.check_ns_if_set(&r.namespace)?;
+        Ok(Response::new(batch::describe(self, r).await?))
+    }
+
+    async fn list_batch_operations(
+        &self,
+        r: Request<wsv1::ListBatchOperationsRequest>,
+    ) -> Res<wsv1::ListBatchOperationsResponse> {
+        let r = r.into_inner();
+        self.check_ns_if_set(&r.namespace)?;
+        Ok(Response::new(batch::list(self, r).await?))
     }
 }

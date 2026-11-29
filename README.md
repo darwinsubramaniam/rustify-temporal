@@ -41,6 +41,7 @@ client = await Client.connect("127.0.0.1:7233", namespace="default")
 | Workers and task queues | same behaviour as the Go server (264 side-by-side steps): `DescribeTaskQueue` in legacy and enhanced modes (pollers, backlog stats by priority, effective rate limits, config), `ListTaskQueuePartitions`, `UpdateTaskQueueConfig` (rate limits and fairness weights, persisted; reported, not yet enforced), the worker registry (`RecordWorkerHeartbeat`, `ListWorkers` / `CountWorkers` with the Go server's query language, `DescribeWorker`), `ShutdownWorker` (ends and refuses the worker's polls); tasks are handed out by priority |
 | Durability | every change is written to SQLite in one transaction; open runs, timers, queued tasks and activity retries are restored after a restart |
 | Visibility | list, count (with `GROUP BY ExecutionStatus`), scan, list open/closed, `GetSearchAttributes`; the Go SQL visibility query language with the same results and errors as the Go server (408 side-by-side steps): system and custom search attributes, `AND`/`OR`/`NOT`, `BETWEEN`, `IN`, `STARTS_WITH`, `IS NULL`, `NOW() - '1h'`, Text and KeywordList matching, paging; custom search attribute aliases set with `UpdateNamespace` and checked at start |
+| Batch operations | start, stop, describe, list, same behaviour as the Go server (125 side-by-side steps): terminate, cancel, signal, delete, reset and workflow-options batches over a visibility query or a list of executions, the Go validation and errors, one running job per namespace, rate limit (`max_operations_per_second`, at most 50/s) and concurrency, progress counts, stop; jobs are system workflows like on the Go server and carry on after a restart |
 | Other | gRPC health service, gzip compression, `GetSystemInfo`, `GetClusterInfo` |
 
 ## Not yet
@@ -54,7 +55,8 @@ These answer with a clear error (`unimplemented` or `invalid argument`) instead 
 - Cron schedules on workflows (`cron_schedule`; the Schedules API is supported)
 - Nexus operations and update completion callbacks
 - Worker versioning / deployments, eager workflow start
-- Batch operations, archival, retention clean-up (closed runs are kept)
+- Archival, retention clean-up (closed runs are kept)
+- Batch reset-activities and activity-options operations leave activities unchanged (activity pause, reset and options are missing); standalone-activity batches are refused, as by default on the Go server
 - `ORDER BY` in visibility queries (refused, as by the Go server's SQL visibility store)
 - The Operator service (`AddSearchAttributes` and friends; aliases can be set with `UpdateNamespace`)
 - Multi-node clustering, TLS and authorization
@@ -110,6 +112,8 @@ SDK workers / clients ──gRPC──► service.rs (WorkflowService)
                                ├─ visibility.rs history reads, describe
                                ├─ listing.rs    list/count/scan: a visibility record per run
                                ├─ vquery/       the visibility query language (parser, checks, SQL)
+                               ├─ batch.rs      batch operations: jobs as system workflows, run by an
+                               │                in-process worker per namespace
                                └─ sadefs.rs     search attribute definitions and aliases
                                    │
                                    ▼
