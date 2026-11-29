@@ -135,5 +135,10 @@ cargo test                                         # unit tests
 ./scripts/sync-protos.sh --check                    # proto/ still matches the Go server's contract
 ```
 
+Before your first push, run `./scripts/install-hooks.sh` once per clone. It makes git use
+`.githooks/`, whose pre-push hook refuses a push that CI's format and lint jobs would fail
+(rustfmt, ruff format, gofmt, clippy) and prints the command that fixes it. It covers every git
+worktree of the clone. `git push --no-verify` skips it once.
+
 `scripts/e2e.sh` builds the server, runs the Python suite (it starts its own server, including a
 restart to check durability), then the Go checks. It needs `uv` and `go`.
